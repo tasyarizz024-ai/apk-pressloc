@@ -9,10 +9,13 @@ void main() {
   });
 
   testWidgets('Login screen renders and opens student role', (tester) async {
+    SharedPreferences.setMockInitialValues({
+      'presloc_pw_changed_0064629105': true,
+    });
     await tester.pumpWidget(const PreslocApp());
     await tester.pumpAndSettle();
 
-    expect(find.text('PRESLOC'), findsOneWidget);
+    expect(find.text('Absensi & Lokasi Siswa'), findsOneWidget);
     expect(find.text('Masuk ke Sistem'), findsOneWidget);
 
     await tester.enterText(find.byType(TextField).at(0), '0064629105');
@@ -20,7 +23,7 @@ void main() {
     await tester.tap(find.text('MASUK'));
     await tester.pumpAndSettle();
 
-    expect(find.text('Beranda Siswa'), findsOneWidget);
+    expect(find.text('Pantauan Siswa'), findsOneWidget);
   });
 
   testWidgets('Guru role opens dashboard', (tester) async {
@@ -34,6 +37,6 @@ void main() {
     await tester.tap(find.text('MASUK'));
     await tester.pumpAndSettle();
 
-    expect(find.text('Dashboard Guru BK'), findsOneWidget);
+    expect(find.text('Pantauan BK'), findsOneWidget);
   });
 }
