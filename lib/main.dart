@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:convert';
 import 'package:excel/excel.dart' as xl;
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter/foundation.dart';
@@ -8,6 +9,7 @@ import 'package:flutter_map/flutter_map.dart';
 import 'package:geolocator/geolocator.dart';
 import 'package:latlong2/latlong.dart' as ll;
 import 'package:mobile_scanner/mobile_scanner.dart';
+import 'package:image_picker/image_picker.dart';
 import 'package:qr_flutter/qr_flutter.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:supabase_flutter/supabase_flutter.dart';
@@ -18,6 +20,88 @@ const String supabasePublishableKey =
 
 const double schoolLat = -5.3687;
 const double schoolLng = 105.2247;
+const String defaultSchoolName = 'Nama Sekolah';
+const Duration supabaseRequestTimeout = Duration(seconds: 20);
+
+class GeofenceSettings {
+  const GeofenceSettings({
+    this.latitude = schoolLat,
+    this.longitude = schoolLng,
+    this.radiusMeters = 500,
+    this.schoolName = defaultSchoolName,
+  });
+
+  final double latitude;
+  final double longitude;
+  final int radiusMeters;
+  final String schoolName;
+
+  static Future<GeofenceSettings> load() async {
+    if (supabaseInitialized) {
+      try {
+        final row = await supabase
+            .from('school_settings')
+            .select('latitude, longitude, radius_meters, school_name')
+            .eq('id', 1)
+            .maybeSingle()
+            .timeout(supabaseRequestTimeout);
+        if (row != null) {
+          final settings = GeofenceSettings.fromRow(row);
+          await settings.cacheLocally();
+          return settings;
+        }
+        debugPrint('school_settings belum memiliki baris konfigurasi id=1.');
+      } catch (error) {
+        debugPrint('Gagal memuat school_settings dari Supabase: $error');
+      }
+    }
+
+    final prefs = await SharedPreferences.getInstance();
+    return GeofenceSettings(
+      latitude: prefs.getDouble('presloc_school_latitude') ?? schoolLat,
+      longitude: prefs.getDouble('presloc_school_longitude') ?? schoolLng,
+      radiusMeters: prefs.getInt('presloc_school_radius') ?? 500,
+      schoolName: prefs.getString('presloc_school_name') ?? defaultSchoolName,
+    );
+  }
+
+  factory GeofenceSettings.fromRow(Map<String, dynamic> row) {
+    return GeofenceSettings(
+      latitude: (row['latitude'] as num).toDouble(),
+      longitude: (row['longitude'] as num).toDouble(),
+      radiusMeters: (row['radius_meters'] as num).toInt(),
+      schoolName: (row['school_name'] as String?)?.trim().isNotEmpty == true
+          ? (row['school_name'] as String).trim()
+          : defaultSchoolName,
+    );
+  }
+
+  Future<void> save({
+    required String identity,
+    required String password,
+  }) async {
+    await supabase.rpc(
+      'update_school_settings',
+      params: {
+        'p_identity': identity,
+        'p_password': password,
+        'p_latitude': latitude,
+        'p_longitude': longitude,
+        'p_radius_meters': radiusMeters,
+        'p_school_name': schoolName,
+      },
+    ).timeout(supabaseRequestTimeout);
+    await cacheLocally();
+  }
+
+  Future<void> cacheLocally() async {
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setDouble('presloc_school_latitude', latitude);
+    await prefs.setDouble('presloc_school_longitude', longitude);
+    await prefs.setInt('presloc_school_radius', radiusMeters);
+    await prefs.setString('presloc_school_name', schoolName);
+  }
+}
 
 final FlutterLocalNotificationsPlugin flutterLocalNotificationsPlugin =
     FlutterLocalNotificationsPlugin();
@@ -30,8 +114,8 @@ Future<void> initNotificationService() async {
     const initSettings = InitializationSettings(android: androidSettings);
     await flutterLocalNotificationsPlugin.initialize(initSettings);
 
-    final androidPlugin = flutterLocalNotificationsPlugin
-        .resolvePlatformSpecificImplementation<
+    final androidPlugin =
+        flutterLocalNotificationsPlugin.resolvePlatformSpecificImplementation<
             AndroidFlutterLocalNotificationsPlugin>();
     await androidPlugin?.requestNotificationsPermission();
   } catch (_) {}
@@ -53,8 +137,7 @@ Future<void> showLocalNotification({
       priority: Priority.high,
       icon: '@mipmap/ic_launcher',
     );
-    const notificationDetails =
-        NotificationDetails(android: androidDetails);
+    const notificationDetails = NotificationDetails(android: androidDetails);
     await flutterLocalNotificationsPlugin.show(
       id,
       title,
@@ -71,10 +154,127 @@ Future<void> main() async {
     url: supabaseUrl,
     publishableKey: supabasePublishableKey,
   );
+  supabaseInitialized = true;
   runApp(const PreslocApp());
 }
 
 SupabaseClient get supabase => Supabase.instance.client;
+bool supabaseInitialized = false;
+
+class PreslocSession {
+  static String identity = '';
+  static String password = '';
+  static final ValueNotifier<ProfileDetails> profile =
+      ValueNotifier(const ProfileDetails());
+
+  static bool get isActive => identity.isNotEmpty && password.isNotEmpty;
+
+  static Map<String, dynamic> get credentials => {
+        'p_identity': identity,
+        'p_password': password,
+      };
+
+  static void start(String accountIdentity, String accountPassword) {
+    identity = accountIdentity;
+    password = accountPassword;
+  }
+
+  static void updatePassword(String newPassword) {
+    password = newPassword;
+  }
+
+  static void updateProfile({String? name, String? image}) {
+    profile.value = ProfileDetails(
+      name: name ?? profile.value.name,
+      image: image ?? profile.value.image,
+    );
+  }
+
+  static void clear() {
+    identity = '';
+    password = '';
+    profile.value = const ProfileDetails();
+  }
+}
+
+class ProfileDetails {
+  const ProfileDetails({this.name = '', this.image = ''});
+
+  final String name;
+  final String image;
+}
+
+Future<dynamic> fetchGuruData(
+  String kind, {
+  DateTime? startDate,
+  DateTime? endDate,
+  String? studentNis,
+}) {
+  final params = <String, dynamic>{
+    ...PreslocSession.credentials,
+    'p_kind': kind,
+  };
+  if (startDate != null) {
+    params['p_start_date'] = _formatDate(startDate);
+  }
+  if (endDate != null) {
+    params['p_end_date'] = _formatDate(endDate);
+  }
+  if (studentNis != null) params['p_student_nis'] = studentNis;
+  return supabase
+      .rpc('presloc_guru_data', params: params)
+      .timeout(supabaseRequestTimeout);
+}
+
+Future<dynamic> runGuruAction(
+  String action, {
+  String? studentId,
+  String? nama,
+  String? nis,
+  String? kelas,
+  String? mode,
+  String? attendanceTime,
+  String? attendanceDate,
+  List<Map<String, String>>? rows,
+}) {
+  final params = <String, dynamic>{
+    ...PreslocSession.credentials,
+    'p_action': action,
+  };
+  if (studentId != null) params['p_student_id'] = studentId;
+  if (nama != null) params['p_nama'] = nama;
+  if (nis != null) params['p_nis'] = nis;
+  if (kelas != null) params['p_kelas'] = kelas;
+  if (mode != null) params['p_mode'] = mode;
+  if (attendanceTime != null) {
+    params['p_attendance_time'] = attendanceTime;
+  }
+  if (attendanceDate != null) {
+    params['p_attendance_date'] = attendanceDate;
+  }
+  if (rows != null) params['p_rows'] = rows;
+  return supabase
+      .rpc('presloc_guru_action', params: params)
+      .timeout(supabaseRequestTimeout);
+}
+
+Future<dynamic> fetchStudentData(String kind) {
+  final params = <String, dynamic>{
+    ...PreslocSession.credentials,
+    'p_kind': kind,
+  };
+  if (kind == 'today') params['p_attendance_date'] = todayIsoDate();
+  return supabase
+      .rpc(
+        'presloc_student_data',
+        params: params,
+      )
+      .timeout(supabaseRequestTimeout);
+}
+
+String _formatDate(DateTime date) =>
+    '${date.year}-${date.month.toString().padLeft(2, '0')}-'
+    '${date.day.toString().padLeft(2, '0')}';
 
 String todayIsoDate() {
   final now = DateTime.now();
@@ -119,6 +319,12 @@ class _PreslocAppState extends State<PreslocApp> {
   Future<void> _loadSession() async {
     final prefs = await SharedPreferences.getInstance();
     final role = prefs.getString('presloc_role');
+    if (!PreslocSession.isActive) {
+      await prefs.remove('presloc_role');
+      if (!mounted) return;
+      setState(() => home = const LoginScreen());
+      return;
+    }
     if (!mounted) return;
     setState(() {
       home = role == 'Guru BK'
@@ -138,7 +344,7 @@ class _PreslocAppState extends State<PreslocApp> {
         useMaterial3: true,
         scaffoldBackgroundColor: AppColors.bg,
         colorScheme: ColorScheme.fromSeed(seedColor: AppColors.maroon),
-        fontFamily: 'Roboto',
+        fontFamily: 'Plus Jakarta Sans',
       ),
       home: home,
     );
@@ -156,11 +362,12 @@ class LoginScreen extends StatefulWidget {
 }
 
 class _LoginScreenState extends State<LoginScreen> {
-  String role = 'Siswa';
+  String schoolName = defaultSchoolName;
   bool obscurePassword = true;
   bool loading = false;
   final TextEditingController identityController = TextEditingController();
   final TextEditingController passwordController = TextEditingController();
+  StreamSubscription? _settingsSub;
 
   int failedAttempts = 0;
   int lockoutSecondsRemaining = 0;
@@ -170,6 +377,36 @@ class _LoginScreenState extends State<LoginScreen> {
   void initState() {
     super.initState();
     _checkLockoutStatus();
+    _loadSchoolName();
+    _subscribeToSchoolName();
+  }
+
+  Future<void> _loadSchoolName() async {
+    final settings = await GeofenceSettings.load();
+    if (mounted) setState(() => schoolName = settings.schoolName);
+  }
+
+  void _subscribeToSchoolName() {
+    if (!supabaseInitialized) return;
+    try {
+      _settingsSub = supabase
+          .from('school_settings')
+          .stream(primaryKey: ['id'])
+          .eq('id', 1)
+          .listen(
+            (rows) {
+              if (rows.isEmpty || !mounted) return;
+              setState(() {
+                schoolName = GeofenceSettings.fromRow(rows.first).schoolName;
+              });
+            },
+            onError: (Object error, StackTrace stackTrace) {
+              debugPrint('Realtime nama sekolah gagal: $error');
+            },
+          );
+    } catch (error) {
+      debugPrint('Tidak dapat berlangganan nama sekolah: $error');
+    }
   }
 
   Future<void> _checkLockoutStatus() async {
@@ -219,6 +456,7 @@ class _LoginScreenState extends State<LoginScreen> {
   @override
   void dispose() {
     lockoutTimer?.cancel();
+    _settingsSub?.cancel();
     identityController.dispose();
     passwordController.dispose();
     super.dispose();
@@ -252,35 +490,49 @@ class _LoginScreenState extends State<LoginScreen> {
     String userId = '';
     String nama = '';
     String kelas = '';
+    String profileImage = '';
+    Object? loginError;
 
     try {
-      final user = await supabase
-          .from('users')
-          .select()
-          .eq('nis_or_email', identity)
-          .eq('password', password)
-          .maybeSingle();
-
-      if (user != null) {
-        detectedRole = user['role'] as String?;
+      final result = await supabase.rpc(
+        'login_presloc',
+        params: {
+          'p_identity': identity,
+          'p_password': password,
+        },
+      ).timeout(supabaseRequestTimeout);
+      if (result != null && result is! Map) {
+        throw const FormatException(
+          'Respons login dari server tidak sesuai format.',
+        );
+      }
+      if (result is Map) {
+        final user = Map<String, dynamic>.from(result);
+        final accountRole = user['role'] as String?;
+        if (accountRole == 'Siswa' || accountRole == 'Guru BK') {
+          detectedRole = accountRole;
+        }
         userId = user['id'] as String? ?? '';
         nama = user['nama'] as String? ?? '';
         kelas = user['kelas'] as String? ?? '';
+        profileImage = user['profile_image'] as String? ?? '';
       }
     } catch (e) {
-      // Fallback jika offline / widget test
-      if (identity == '0064629105' && password == '123456') {
-        detectedRole = 'Siswa';
-        nama = 'Ahmad Fauzan';
-        kelas = 'XII MIPA 2';
-      } else if (identity == 'guru@presloc' && password == '123456') {
-        detectedRole = 'Guru BK';
-        nama = 'Ibu Dra. Siti Rahayu';
-      }
+      loginError = e;
     }
 
     if (!mounted) return;
     setState(() => loading = false);
+    if (loginError != null) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          backgroundColor: AppColors.red,
+          content:
+              Text('Tidak dapat menghubungi server. Coba lagi. ($loginError)'),
+        ),
+      );
+      return;
+    }
 
     if (!mounted) return;
     final messenger = ScaffoldMessenger.of(context);
@@ -333,6 +585,13 @@ class _LoginScreenState extends State<LoginScreen> {
     await prefs.setString('presloc_user_id', userId);
     await prefs.setString('presloc_nama', nama);
     await prefs.setString('presloc_kelas', kelas);
+    if (profileImage.isEmpty) {
+      await prefs.remove('presloc_profile_image');
+    } else {
+      await prefs.setString('presloc_profile_image', profileImage);
+    }
+    PreslocSession.start(identity, password);
+    PreslocSession.updateProfile(name: nama, image: profileImage);
 
     // Cek jika password masih bawaan / root default
     final isDefaultPassword = (password == '123456' || password == 'root');
@@ -341,8 +600,8 @@ class _LoginScreenState extends State<LoginScreen> {
     if (!mounted) return;
     if (isDefaultPassword && !hasChanged && detectedRole == 'Siswa') {
       _showMandatoryChangePasswordDialog(
-        userId: userId,
         identity: identity,
+        currentPassword: password,
         destinationRole: detectedRole,
       );
       return;
@@ -356,8 +615,8 @@ class _LoginScreenState extends State<LoginScreen> {
   }
 
   void _showMandatoryChangePasswordDialog({
-    required String userId,
     required String identity,
+    required String currentPassword,
     required String destinationRole,
   }) {
     final newPwController = TextEditingController();
@@ -446,8 +705,8 @@ class _LoginScreenState extends State<LoginScreen> {
                         final np = newPwController.text.trim();
                         final cp = confirmPwController.text.trim();
                         if (np.length < 6) {
-                          setDlgState(() => errorText =
-                              'Kata sandi minimal 6 karakter.');
+                          setDlgState(() =>
+                              errorText = 'Kata sandi minimal 6 karakter.');
                           return;
                         }
                         if (np == '123456' || np == 'root') {
@@ -456,21 +715,25 @@ class _LoginScreenState extends State<LoginScreen> {
                           return;
                         }
                         if (np != cp) {
-                          setDlgState(() => errorText =
-                              'Konfirmasi kata sandi tidak cocok.');
+                          setDlgState(() =>
+                              errorText = 'Konfirmasi kata sandi tidak cocok.');
                           return;
                         }
 
                         setDlgState(() => saving = true);
                         try {
-                          if (userId.isNotEmpty) {
-                            await supabase
-                                .from('users')
-                                .update({'password': np}).eq('id', userId);
-                          }
+                          await supabase.rpc(
+                            'update_user_profile',
+                            params: {
+                              'p_identity': identity,
+                              'p_current_password': currentPassword,
+                              'p_new_password': np,
+                              'p_profile_image': null,
+                            },
+                          ).timeout(supabaseRequestTimeout);
+                          PreslocSession.updatePassword(np);
                           final p = await SharedPreferences.getInstance();
-                          await p.setBool(
-                              'presloc_pw_changed_$identity', true);
+                          await p.setBool('presloc_pw_changed_$identity', true);
                           if (!context.mounted) return;
                           Navigator.of(context).pop();
                           Navigator.of(context).pushReplacement(
@@ -547,18 +810,18 @@ class _LoginScreenState extends State<LoginScreen> {
                       color: Colors.white.withValues(alpha: 0.16),
                       borderRadius: BorderRadius.circular(14),
                     ),
-                    child: const Icon(
-                      Icons.shield_rounded,
-                      color: Colors.white,
-                      size: 28,
+                    padding: const EdgeInsets.all(5),
+                    child: Image.asset(
+                      'design-ui/logo_perisai_sekolah/screen.png',
+                      fit: BoxFit.contain,
                     ),
                   ),
                   const SizedBox(width: 12),
-                  const Expanded(
+                  Expanded(
                     child: Column(
                       crossAxisAlignment: CrossAxisAlignment.start,
                       children: [
-                        Text(
+                        const Text(
                           'Absensi & Lokasi Siswa',
                           style: TextStyle(
                             color: Colors.white,
@@ -566,10 +829,10 @@ class _LoginScreenState extends State<LoginScreen> {
                             fontWeight: FontWeight.w800,
                           ),
                         ),
-                        SizedBox(height: 2),
+                        const SizedBox(height: 2),
                         Text(
-                          'SMA Negeri 1 Prestasi',
-                          style: TextStyle(
+                          schoolName,
+                          style: const TextStyle(
                             color: Colors.white70,
                             fontSize: 12,
                           ),
@@ -581,57 +844,14 @@ class _LoginScreenState extends State<LoginScreen> {
               ),
             ),
 
-            // Ilustrasi / Badge Tengah
             Padding(
-              padding: const EdgeInsets.fromLTRB(20, 20, 20, 0),
-              child: Container(
-                width: double.infinity,
-                padding: const EdgeInsets.symmetric(vertical: 18, horizontal: 16),
-                decoration: BoxDecoration(
-                  color: Colors.white,
-                  borderRadius: BorderRadius.circular(20),
-                  border: Border.all(color: AppColors.border),
-                ),
-                child: Row(
-                  children: [
-                    Container(
-                      width: 56,
-                      height: 56,
-                      decoration: BoxDecoration(
-                        color: AppColors.maroonSoft,
-                        borderRadius: BorderRadius.circular(16),
-                      ),
-                      child: const Icon(
-                        Icons.qr_code_scanner_rounded,
-                        color: AppColors.maroon,
-                        size: 30,
-                      ),
-                    ),
-                    const SizedBox(width: 14),
-                    const Expanded(
-                      child: Column(
-                        crossAxisAlignment: CrossAxisAlignment.start,
-                        children: [
-                          Text(
-                            'PRESLOC System',
-                            style: TextStyle(
-                              fontWeight: FontWeight.w800,
-                              fontSize: 15,
-                              color: AppColors.textDark,
-                            ),
-                          ),
-                          SizedBox(height: 3),
-                          Text(
-                            'Presensi QR Code & Pemantauan Geofencing Real-Time',
-                            style: TextStyle(
-                              color: AppColors.textMuted,
-                              fontSize: 12,
-                            ),
-                          ),
-                        ],
-                      ),
-                    ),
-                  ],
+              padding: const EdgeInsets.fromLTRB(28, 8, 28, 0),
+              child: SizedBox(
+                height: 220,
+                child: Image.asset(
+                  'design-ui/flat_modern_vector_illustration_of_three_friendly_indonesian_high_school/screen.png',
+                  fit: BoxFit.contain,
+                  semanticLabel: 'Ilustrasi siswa melakukan presensi QR',
                 ),
               ),
             ),
@@ -696,19 +916,6 @@ class _LoginScreenState extends State<LoginScreen> {
                       ],
                     ),
                     const SizedBox(height: 16),
-                    _RoleSelector(
-                      role: role,
-                      onChanged: (value) {
-                        setState(() {
-                          role = value;
-                          if (value == 'Siswa' &&
-                              identityController.text.isEmpty) {
-                            identityController.text = '';
-                          }
-                        });
-                      },
-                    ),
-                    const SizedBox(height: 16),
                     const _FieldLabel('Email / NIS'),
                     const SizedBox(height: 6),
                     _InputField(
@@ -717,27 +924,15 @@ class _LoginScreenState extends State<LoginScreen> {
                       controller: identityController,
                     ),
                     const SizedBox(height: 14),
-                    Row(
+                    const Row(
                       mainAxisAlignment: MainAxisAlignment.spaceBetween,
                       children: [
-                        const _FieldLabel('Kata Sandi'),
-                        GestureDetector(
-                          onTap: () {
-                            ScaffoldMessenger.of(context).showSnackBar(
-                              const SnackBar(
-                                content: Text(
-                                  'Demo: Siswa (0064629105 / 123456) | Guru BK (guru@presloc / 123456)',
-                                ),
-                              ),
-                            );
-                          },
-                          child: const Text(
-                            'Info Akun?',
-                            style: TextStyle(
-                              color: AppColors.maroon,
-                              fontSize: 12,
-                              fontWeight: FontWeight.w700,
-                            ),
+                        _FieldLabel('Kata Sandi'),
+                        Text(
+                          'Peran dikenali otomatis',
+                          style: TextStyle(
+                            color: AppColors.textMuted,
+                            fontSize: 11,
                           ),
                         ),
                       ],
@@ -792,8 +987,9 @@ class _LoginScreenState extends State<LoginScreen> {
                       width: double.infinity,
                       height: 52,
                       child: FilledButton(
-                        onPressed:
-                            (loading || lockoutSecondsRemaining > 0) ? null : login,
+                        onPressed: (loading || lockoutSecondsRemaining > 0)
+                            ? null
+                            : login,
                         style: FilledButton.styleFrom(
                           backgroundColor: AppColors.maroon,
                           shape: RoundedRectangleBorder(
@@ -833,7 +1029,7 @@ class _LoginScreenState extends State<LoginScreen> {
                           SizedBox(width: 10),
                           Expanded(
                             child: Text(
-                              'Peran (Guru BK / Siswa) dikenali otomatis dari akun saat berhasil login.',
+                              'Jenis akun ditentukan otomatis saat Anda masuk.',
                               style: TextStyle(
                                 fontSize: 11.5,
                                 color: AppColors.textDark,
@@ -848,11 +1044,11 @@ class _LoginScreenState extends State<LoginScreen> {
               ),
             ),
 
-            const Padding(
-              padding: EdgeInsets.only(bottom: 24),
+            Padding(
+              padding: const EdgeInsets.only(bottom: 24),
               child: Column(
                 children: [
-                  Text(
+                  const Text(
                     'PORTAL TERPADU PRESENSI PRESISI',
                     style: TextStyle(
                       color: Color(0xFF9EA3AE),
@@ -861,10 +1057,10 @@ class _LoginScreenState extends State<LoginScreen> {
                       letterSpacing: 0.5,
                     ),
                   ),
-                  SizedBox(height: 2),
+                  const SizedBox(height: 2),
                   Text(
-                    'SMA Negeri 1 Prestasi • PRESLOC v1.0',
-                    style: TextStyle(
+                    '$schoolName • PRESLOC v1.0',
+                    style: const TextStyle(
                       color: Color(0xFFB3B7C0),
                       fontSize: 10,
                     ),
@@ -874,51 +1070,6 @@ class _LoginScreenState extends State<LoginScreen> {
             ),
           ],
         ),
-      ),
-    );
-  }
-}
-
-class _RoleSelector extends StatelessWidget {
-  const _RoleSelector({required this.role, required this.onChanged});
-
-  final String role;
-  final ValueChanged<String> onChanged;
-
-  @override
-  Widget build(BuildContext context) {
-    return Container(
-      padding: const EdgeInsets.all(4),
-      decoration: BoxDecoration(
-        color: const Color(0xFFF1F2F4),
-        borderRadius: BorderRadius.circular(12),
-      ),
-      child: Row(
-        children: ['Siswa', 'Guru BK'].map((value) {
-          final active = role == value;
-          return Expanded(
-            child: GestureDetector(
-              onTap: () => onChanged(value),
-              child: AnimatedContainer(
-                duration: const Duration(milliseconds: 180),
-                height: 40,
-                alignment: Alignment.center,
-                decoration: BoxDecoration(
-                  color: active ? AppColors.maroon : Colors.transparent,
-                  borderRadius: BorderRadius.circular(9),
-                ),
-                child: Text(
-                  value,
-                  style: TextStyle(
-                    color: active ? Colors.white : AppColors.textMuted,
-                    fontWeight: FontWeight.w700,
-                    fontSize: 13,
-                  ),
-                ),
-              ),
-            ),
-          );
-        }).toList(),
       ),
     );
   }
@@ -1000,9 +1151,14 @@ class _StudentShellState extends State<StudentShell> {
   int index = 0;
 
   Future<void> logout() async {
+    PreslocSession.clear();
     final prefs = await SharedPreferences.getInstance();
     await prefs.remove('presloc_role');
     await prefs.remove('presloc_identity');
+    await prefs.remove('presloc_user_id');
+    await prefs.remove('presloc_nama');
+    await prefs.remove('presloc_kelas');
+    await prefs.remove('presloc_profile_image');
     if (!mounted) return;
     Navigator.of(context).pushAndRemoveUntil(
       MaterialPageRoute(builder: (_) => const LoginScreen()),
@@ -1014,21 +1170,18 @@ class _StudentShellState extends State<StudentShell> {
   Widget build(BuildContext context) {
     final pages = [
       StudentHomePage(
-        onOpenMap: () => setState(() => index = 1),
         onLogout: logout,
       ),
-      const MapPage(),
-      const AttendancePage(),
+      const StudentAttendancePage(),
       ProfilePage(onLogout: logout, role: 'Siswa'),
     ];
     return Scaffold(
       body: pages[index],
       bottomNavigationBar: _BottomBar(
         index: index,
-        labels: const ['Pantauan', 'Peta Area', 'Presensi', 'Profil'],
+        labels: const ['Beranda', 'Presensi Saya', 'Profil'],
         icons: const [
           Icons.analytics_outlined,
-          Icons.location_on_outlined,
           Icons.assignment_ind_outlined,
           Icons.person_outline_rounded,
         ],
@@ -1038,14 +1191,171 @@ class _StudentShellState extends State<StudentShell> {
   }
 }
 
+class StudentAttendancePage extends StatefulWidget {
+  const StudentAttendancePage({super.key});
+
+  @override
+  State<StudentAttendancePage> createState() => _StudentAttendancePageState();
+}
+
+class _StudentAttendancePageState extends State<StudentAttendancePage> {
+  List<Map<String, dynamic>> records = [];
+  bool loading = true;
+  String? errorMessage;
+
+  @override
+  void initState() {
+    super.initState();
+    _loadAttendance();
+  }
+
+  Future<void> _loadAttendance({bool showLoading = false}) async {
+    if (showLoading && mounted) {
+      setState(() {
+        loading = true;
+        errorMessage = null;
+      });
+    }
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      final studentId = prefs.getString('presloc_user_id') ?? '';
+      if (studentId.isEmpty) {
+        if (!mounted) return;
+        setState(() => loading = false);
+        return;
+      }
+
+      if (!PreslocSession.isActive) {
+        throw StateError(
+            'Silakan masuk kembali untuk memuat riwayat presensi.');
+      }
+      final result = await fetchStudentData('history');
+      if (!mounted) return;
+      setState(() {
+        records = List<Map<String, dynamic>>.from(result);
+        loading = false;
+      });
+    } catch (error) {
+      if (!mounted) return;
+      setState(() {
+        loading = false;
+        errorMessage = 'Riwayat presensi gagal dimuat: $error';
+      });
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return SafeArea(
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          const Padding(
+            padding: EdgeInsets.fromLTRB(16, 16, 16, 12),
+            child: _TopHeader(
+              subtitle: 'RIWAYAT PRIBADI',
+              title: 'Presensi Saya',
+              initials: 'PS',
+            ),
+          ),
+          if (loading)
+            const Expanded(child: Center(child: CircularProgressIndicator()))
+          else if (errorMessage != null)
+            Expanded(
+              child: Center(
+                child: Padding(
+                  padding: const EdgeInsets.all(24),
+                  child: Column(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      Text(errorMessage!, textAlign: TextAlign.center),
+                      const SizedBox(height: 12),
+                      OutlinedButton.icon(
+                        onPressed: () => _loadAttendance(showLoading: true),
+                        icon: const Icon(Icons.refresh_rounded),
+                        label: const Text('Coba lagi'),
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+            )
+          else if (records.isEmpty)
+            const Expanded(
+              child: Center(
+                child: Padding(
+                  padding: EdgeInsets.all(24),
+                  child: Text(
+                    'Belum ada riwayat presensi untuk akun ini.',
+                    textAlign: TextAlign.center,
+                  ),
+                ),
+              ),
+            )
+          else
+            Expanded(
+              child: ListView.separated(
+                padding: const EdgeInsets.fromLTRB(16, 4, 16, 20),
+                itemCount: records.length,
+                separatorBuilder: (_, __) => const SizedBox(height: 8),
+                itemBuilder: (context, index) {
+                  final record = records[index];
+                  return Container(
+                    padding: const EdgeInsets.all(16),
+                    decoration: BoxDecoration(
+                      color: Colors.white,
+                      borderRadius: BorderRadius.circular(14),
+                      border: Border.all(color: AppColors.border),
+                    ),
+                    child: Row(
+                      children: [
+                        const CircleAvatar(
+                          backgroundColor: AppColors.maroonSoft,
+                          child: Icon(
+                            Icons.event_available_rounded,
+                            color: AppColors.maroon,
+                          ),
+                        ),
+                        const SizedBox(width: 12),
+                        Expanded(
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: [
+                              Text(
+                                record['tanggal'] as String? ?? '-',
+                                style: const TextStyle(
+                                  fontWeight: FontWeight.w800,
+                                ),
+                              ),
+                              Text(
+                                'Masuk ${record['jam_masuk'] ?? '--:--'}'
+                                '  •  Pulang ${record['jam_pulang'] ?? '--:--'}',
+                                style: const TextStyle(
+                                  color: AppColors.textMuted,
+                                  fontSize: 12,
+                                ),
+                              ),
+                            ],
+                          ),
+                        ),
+                      ],
+                    ),
+                  );
+                },
+              ),
+            ),
+        ],
+      ),
+    );
+  }
+}
+
 class StudentHomePage extends StatefulWidget {
   const StudentHomePage({
     super.key,
-    required this.onOpenMap,
     required this.onLogout,
   });
 
-  final VoidCallback onOpenMap;
   final VoidCallback onLogout;
 
   @override
@@ -1053,30 +1363,35 @@ class StudentHomePage extends StatefulWidget {
 }
 
 class _StudentHomePageState extends State<StudentHomePage> {
-  String qrData = 'PRESLOC|0064629105';
+  String qrData = '';
   String studentId = '';
-  String studentName = 'Ahmad Fauzan';
-  String studentNis = '0064629105';
-  String studentKelas = 'XII MIPA 2';
-  int secondsRemaining = 162; // 02:42
+  String studentName = '';
+  String studentNis = '';
+  String studentKelas = '';
+  String studentProfileImage = '';
+  int secondsRemaining = 180;
   Timer? _timer;
   Timer? _gpsTimer;
   StreamSubscription<Position>? _positionStreamSub;
   bool isTrackingActive = false;
+  bool? isInsideSchool;
   String jamMasuk = '--:--';
   String jamPulang = '--:--';
   int? lastDistance;
   String lastUpdateLabel = 'Menunggu aktivasi Guru BK';
-  StreamSubscription<List<Map<String, dynamic>>>? _attendanceSub;
+  Timer? _attendanceRefreshTimer;
 
   @override
   void initState() {
     super.initState();
+    PreslocSession.profile.addListener(_handleProfileChange);
     _initStudentData();
     _timer = Timer.periodic(const Duration(seconds: 1), (_) {
       if (!mounted) return;
       setState(() {
-        if (secondsRemaining > 0) {
+        if (studentNis.isEmpty) {
+          return;
+        } else if (secondsRemaining > 0) {
           secondsRemaining--;
         } else {
           secondsRemaining = 180;
@@ -1087,47 +1402,61 @@ class _StudentHomePageState extends State<StudentHomePage> {
     });
   }
 
+  void _handleProfileChange() {
+    if (!mounted) return;
+    setState(() {
+      studentName = PreslocSession.profile.value.name;
+      studentProfileImage = PreslocSession.profile.value.image;
+    });
+  }
+
   Future<void> _initStudentData() async {
     final prefs = await SharedPreferences.getInstance();
     final id = prefs.getString('presloc_user_id') ?? '';
-    final nama = prefs.getString('presloc_nama') ?? 'Ahmad Fauzan';
-    final nis = prefs.getString('presloc_identity') ?? '0064629105';
-    final kelas = prefs.getString('presloc_kelas') ?? 'XII MIPA 2';
+    final nama = prefs.getString('presloc_nama') ?? '';
+    final nis = prefs.getString('presloc_identity') ?? '';
+    final kelas = prefs.getString('presloc_kelas') ?? '';
+    final profileImage = prefs.getString('presloc_profile_image') ?? '';
+    PreslocSession.updateProfile(name: nama, image: profileImage);
     if (!mounted) return;
     setState(() {
       studentId = id;
-      studentName = nama.isEmpty ? 'Ahmad Fauzan' : nama;
-      studentNis = nis.isEmpty ? '0064629105' : nis;
-      studentKelas = kelas.isEmpty ? 'XII MIPA 2' : kelas;
-      qrData = 'PRESLOC|$studentNis|${DateTime.now().millisecondsSinceEpoch}';
+      studentName = nama;
+      studentNis = nis;
+      studentKelas = kelas;
+      studentProfileImage = profileImage;
+      qrData = nis.isEmpty
+          ? ''
+          : 'PRESLOC|$studentNis|${DateTime.now().millisecondsSinceEpoch}';
     });
 
     if (id.isNotEmpty) {
-      try {
-        _attendanceSub = supabase
-            .from('attendance')
-            .stream(primaryKey: ['id'])
-            .eq('student_id', id)
-            .listen((rows) {
-              if (!mounted) return;
-              final today = todayIsoDate();
-              final todayRow = rows.where((r) => r['tanggal'] == today).toList();
-              if (todayRow.isNotEmpty) {
-                final row = todayRow.first;
-                final active = row['is_tracking_active'] == true;
-                setState(() {
-                  jamMasuk = (row['jam_masuk'] as String?) ?? '--:--';
-                  jamPulang = (row['jam_pulang'] as String?) ?? '--:--';
-                  isTrackingActive = active;
-                });
-                if (active) {
-                  _startGpsLoop();
-                } else {
-                  _stopGpsLoop();
-                }
-              }
-            });
-      } catch (_) {}
+      _refreshStudentAttendance();
+      _attendanceRefreshTimer =
+          Timer.periodic(const Duration(seconds: 20), (_) {
+        _refreshStudentAttendance();
+      });
+    }
+  }
+
+  Future<void> _refreshStudentAttendance() async {
+    try {
+      final result = await fetchStudentData('today');
+      if (!mounted) return;
+      final row = result is Map ? Map<String, dynamic>.from(result) : null;
+      final active = row?['is_tracking_active'] == true;
+      setState(() {
+        jamMasuk = row?['jam_masuk'] as String? ?? '--:--';
+        jamPulang = row?['jam_pulang'] as String? ?? '--:--';
+        isTrackingActive = active;
+      });
+      if (active) {
+        _startGpsLoop();
+      } else {
+        _stopGpsLoop();
+      }
+    } catch (error) {
+      debugPrint('Gagal memperbarui status presensi siswa: $error');
     }
   }
 
@@ -1147,9 +1476,11 @@ class _StudentHomePageState extends State<StudentHomePage> {
           intervalDuration: const Duration(seconds: 15),
           foregroundNotificationConfig: const ForegroundNotificationConfig(
             notificationTitle: 'Presensi Siswa Aktif (PRESLOC)',
-            notificationText: 'Pelacakan GPS latar belakang aktif memantau radius sekolah.',
+            notificationText:
+                'Pelacakan GPS latar belakang aktif memantau radius sekolah.',
             enableWakeLock: true,
-            notificationIcon: AndroidResource(name: 'ic_launcher', defType: 'mipmap'),
+            notificationIcon:
+                AndroidResource(name: 'ic_launcher', defType: 'mipmap'),
           ),
         );
         _positionStreamSub = Geolocator.getPositionStream(
@@ -1160,7 +1491,8 @@ class _StudentHomePageState extends State<StudentHomePage> {
       } catch (_) {
         // Fallback standard location settings jika foreground notification belum didukung platform
         _positionStreamSub = Geolocator.getPositionStream(
-          locationSettings: const LocationSettings(accuracy: LocationAccuracy.high),
+          locationSettings:
+              const LocationSettings(accuracy: LocationAccuracy.high),
         ).listen((pos) {
           _handlePositionUpdate(pos);
         });
@@ -1178,29 +1510,34 @@ class _StudentHomePageState extends State<StudentHomePage> {
   Future<void> _handlePositionUpdate(Position pos) async {
     if (studentId.isEmpty) return;
     try {
+      final geofence = await GeofenceSettings.load();
       final dist = Geolocator.distanceBetween(
         pos.latitude,
         pos.longitude,
-        schoolLat,
-        schoolLng,
+        geofence.latitude,
+        geofence.longitude,
       ).round();
-      final status = dist <= 500 ? 'Aman' : 'Di Luar Area';
-      await supabase.from('locations').upsert({
-        'student_id': studentId,
-        'latitude': pos.latitude,
-        'longitude': pos.longitude,
-        'jarak_meter': dist,
-        'status': status,
-        'updated_at': DateTime.now().toIso8601String(),
-      }, onConflict: 'student_id');
+      final status = dist <= geofence.radiusMeters ? 'Aman' : 'Di Luar Area';
+      await supabase.rpc(
+        'presloc_student_location',
+        params: {
+          ...PreslocSession.credentials,
+          'p_latitude': pos.latitude,
+          'p_longitude': pos.longitude,
+          'p_distance_meters': dist,
+          'p_status': status,
+        },
+      ).timeout(supabaseRequestTimeout);
 
       if (!mounted) return;
       setState(() {
         lastDistance = dist;
-        lastUpdateLabel =
-            'Update ${TimeOfDay.now().format(context)} ($dist m)';
+        isInsideSchool = dist <= geofence.radiusMeters;
+        lastUpdateLabel = 'Update ${TimeOfDay.now().format(context)} ($dist m)';
       });
-    } catch (_) {}
+    } catch (error) {
+      debugPrint('Gagal mengirim lokasi siswa: $error');
+    }
   }
 
   Future<void> _sendLocationOnce() async {
@@ -1230,7 +1567,9 @@ class _StudentHomePageState extends State<StudentHomePage> {
     _timer?.cancel();
     _gpsTimer?.cancel();
     _positionStreamSub?.cancel();
-    _attendanceSub?.cancel();
+    _attendanceRefreshTimer?.cancel();
+    PreslocSession.profile.removeListener(_handleProfileChange);
+    PreslocSession.profile.removeListener(_handleProfileChange);
     super.dispose();
   }
 
@@ -1242,6 +1581,21 @@ class _StudentHomePageState extends State<StudentHomePage> {
 
   @override
   Widget build(BuildContext context) {
+    final studentInitials = studentName
+        .trim()
+        .split(RegExp(r'\s+'))
+        .where((part) => part.isNotEmpty)
+        .take(2)
+        .map((part) => part[0])
+        .join()
+        .toUpperCase();
+    final attendanceStatus = isTrackingActive
+        ? 'Tracking aktif'
+        : jamMasuk != '--:--'
+            ? 'Presensi tercatat'
+            : 'Belum presensi';
+    final attendanceStatusColor =
+        jamMasuk == '--:--' ? AppColors.textMuted : AppColors.green;
     return SafeArea(
       child: SingleChildScrollView(
         padding: const EdgeInsets.fromLTRB(16, 12, 16, 20),
@@ -1250,7 +1604,7 @@ class _StudentHomePageState extends State<StudentHomePage> {
             _TopHeader(
               subtitle: 'PRESENSI & BK',
               title: 'Pantauan Siswa',
-              initials: 'AF',
+              initials: studentInitials.isEmpty ? 'S' : studentInitials,
               onLogout: widget.onLogout,
             ),
             const SizedBox(height: 14),
@@ -1278,17 +1632,22 @@ class _StudentHomePageState extends State<StudentHomePage> {
                 children: [
                   Stack(
                     children: [
-                      const CircleAvatar(
+                      CircleAvatar(
                         radius: 26,
-                        backgroundColor: Color(0xFFF1D9DE),
-                        child: Text(
-                          'AF',
-                          style: TextStyle(
-                            color: AppColors.maroon,
-                            fontWeight: FontWeight.w800,
-                            fontSize: 16,
-                          ),
-                        ),
+                        backgroundColor: const Color(0xFFF1D9DE),
+                        backgroundImage: studentProfileImage.isEmpty
+                            ? null
+                            : MemoryImage(base64Decode(studentProfileImage)),
+                        child: studentProfileImage.isEmpty
+                            ? Text(
+                                studentInitials.isEmpty ? 'S' : studentInitials,
+                                style: const TextStyle(
+                                  color: AppColors.maroon,
+                                  fontWeight: FontWeight.w800,
+                                  fontSize: 16,
+                                ),
+                              )
+                            : null,
                       ),
                       Positioned(
                         right: 0,
@@ -1321,7 +1680,7 @@ class _StudentHomePageState extends State<StudentHomePage> {
                         ),
                         const SizedBox(height: 2),
                         Text(
-                          'Halo, $studentName',
+                          'Halo, ${studentName.isEmpty ? 'Siswa' : studentName}',
                           style: const TextStyle(
                             color: Colors.white,
                             fontSize: 16,
@@ -1329,7 +1688,8 @@ class _StudentHomePageState extends State<StudentHomePage> {
                           ),
                         ),
                         Text(
-                          'NISN: $studentNis • $studentKelas',
+                          'NISN: ${studentNis.isEmpty ? '-' : studentNis}'
+                          ' • ${studentKelas.isEmpty ? '-' : studentKelas}',
                           style: const TextStyle(
                               color: Colors.white70, fontSize: 11),
                         ),
@@ -1421,34 +1781,45 @@ class _StudentHomePageState extends State<StudentHomePage> {
                         ),
                       ],
                     ),
-                    child: QrImageView(
-                      data: qrData,
-                      version: QrVersions.auto,
-                      backgroundColor: Colors.white,
-                      eyeStyle: const QrEyeStyle(
-                        eyeShape: QrEyeShape.square,
-                        color: AppColors.maroon,
-                      ),
-                    ),
+                    child: qrData.isEmpty
+                        ? const Center(
+                            child: Text(
+                              'QR belum tersedia. Muat ulang akun untuk mencoba lagi.',
+                              textAlign: TextAlign.center,
+                              style: TextStyle(color: AppColors.textMuted),
+                            ),
+                          )
+                        : QrImageView(
+                            data: qrData,
+                            version: QrVersions.auto,
+                            backgroundColor: Colors.white,
+                            eyeStyle: const QrEyeStyle(
+                              eyeShape: QrEyeShape.square,
+                              color: AppColors.maroon,
+                            ),
+                          ),
                   ),
                   const SizedBox(height: 12),
                   const Text(
                     'Tunjukkan ke Guru BK saat Masuk atau Pulang',
-                    style: TextStyle(color: AppColors.textMuted, fontSize: 11.5),
+                    style:
+                        TextStyle(color: AppColors.textMuted, fontSize: 11.5),
                   ),
                   const SizedBox(height: 4),
                   TextButton.icon(
-                    onPressed: () {
-                      setState(() {
-                        secondsRemaining = 180;
-                        qrData =
-                            'PRESLOC|0064629105|${DateTime.now().millisecondsSinceEpoch}';
-                      });
-                      ScaffoldMessenger.of(context).showSnackBar(
-                        const SnackBar(
-                            content: Text('Kode QR telah diperbarui')),
-                      );
-                    },
+                    onPressed: studentNis.isEmpty
+                        ? null
+                        : () {
+                            setState(() {
+                              secondsRemaining = 180;
+                              qrData =
+                                  'PRESLOC|$studentNis|${DateTime.now().millisecondsSinceEpoch}';
+                            });
+                            ScaffoldMessenger.of(context).showSnackBar(
+                              const SnackBar(
+                                  content: Text('Kode QR telah diperbarui')),
+                            );
+                          },
                     icon: const Icon(Icons.refresh_rounded,
                         size: 17, color: AppColors.maroon),
                     label: const Text(
@@ -1487,11 +1858,11 @@ class _StudentHomePageState extends State<StudentHomePage> {
                             color: AppColors.maroon, size: 18),
                       ),
                       const SizedBox(width: 10),
-                      const Expanded(
+                      Expanded(
                         child: Column(
                           crossAxisAlignment: CrossAxisAlignment.start,
                           children: [
-                            Text(
+                            const Text(
                               'Status Kehadiran',
                               style: TextStyle(
                                 color: AppColors.textMuted,
@@ -1499,8 +1870,8 @@ class _StudentHomePageState extends State<StudentHomePage> {
                               ),
                             ),
                             Text(
-                              'Hari Ini • Aktif Sekolah',
-                              style: TextStyle(
+                              'Hari Ini • $attendanceStatus',
+                              style: const TextStyle(
                                 fontWeight: FontWeight.w800,
                                 fontSize: 14,
                               ),
@@ -1512,18 +1883,20 @@ class _StudentHomePageState extends State<StudentHomePage> {
                         padding: const EdgeInsets.symmetric(
                             horizontal: 10, vertical: 5),
                         decoration: BoxDecoration(
-                          color: AppColors.greenSoft,
+                          color: jamMasuk == '--:--'
+                              ? AppColors.bg
+                              : AppColors.greenSoft,
                           borderRadius: BorderRadius.circular(20),
                         ),
-                        child: const Row(
+                        child: Row(
                           children: [
                             Icon(Icons.check_circle_outline,
-                                size: 14, color: AppColors.green),
-                            SizedBox(width: 4),
+                                size: 14, color: attendanceStatusColor),
+                            const SizedBox(width: 4),
                             Text(
-                              'Hadir',
+                              attendanceStatus,
                               style: TextStyle(
-                                color: AppColors.green,
+                                color: attendanceStatusColor,
                                 fontSize: 11,
                                 fontWeight: FontWeight.w800,
                               ),
@@ -1540,9 +1913,7 @@ class _StudentHomePageState extends State<StudentHomePage> {
                         child: _TimeBox(
                           label: 'Jam Masuk',
                           time: jamMasuk,
-                          sub: jamMasuk == '--:--'
-                              ? 'Belum Masuk'
-                              : 'Tercatat',
+                          sub: jamMasuk == '--:--' ? 'Belum Masuk' : 'Tercatat',
                           subColor: jamMasuk == '--:--'
                               ? AppColors.textMuted
                               : AppColors.green,
@@ -1661,15 +2032,19 @@ class _StudentHomePageState extends State<StudentHomePage> {
                             color: Colors.white,
                             borderRadius: BorderRadius.circular(20),
                           ),
-                          child: const Row(
+                          child: Row(
                             mainAxisSize: MainAxisSize.min,
                             children: [
-                              Icon(Icons.my_location,
+                              const Icon(Icons.my_location,
                                   size: 13, color: AppColors.green),
-                              SizedBox(width: 5),
+                              const SizedBox(width: 5),
                               Text(
-                                'Dalam Radius Presensi',
-                                style: TextStyle(
+                                isInsideSchool == null
+                                    ? 'Menunggu lokasi GPS'
+                                    : isInsideSchool!
+                                        ? 'Dalam Radius Presensi'
+                                        : 'Di Luar Radius Presensi',
+                                style: const TextStyle(
                                   fontSize: 11,
                                   fontWeight: FontWeight.w700,
                                 ),
@@ -1678,20 +2053,22 @@ class _StudentHomePageState extends State<StudentHomePage> {
                           ),
                         ),
                         const SizedBox(height: 36),
-                        const Row(
+                        Row(
                           mainAxisAlignment: MainAxisAlignment.spaceBetween,
                           children: [
                             Text(
-                              'Area Sekolah (Akurasi: 4 meter)',
-                              style: TextStyle(
+                              lastDistance == null
+                                  ? 'Jarak lokasi belum tersedia'
+                                  : 'Jarak dari sekolah: $lastDistance meter',
+                              style: const TextStyle(
                                 color: Colors.white,
                                 fontSize: 11.5,
                                 fontWeight: FontWeight.w700,
                               ),
                             ),
                             Text(
-                              '07:42 WIB',
-                              style: TextStyle(
+                              TimeOfDay.now().format(context),
+                              style: const TextStyle(
                                 color: Colors.white70,
                                 fontSize: 11,
                               ),
@@ -1712,60 +2089,12 @@ class _StudentHomePageState extends State<StudentHomePage> {
                           fontSize: 11,
                         ),
                       ),
-                      GestureDetector(
-                        onTap: widget.onOpenMap,
-                        child: const Text(
-                          'Rincian Peta >',
-                          style: TextStyle(
-                            color: AppColors.maroon,
-                            fontSize: 11.5,
-                            fontWeight: FontWeight.w800,
-                          ),
-                        ),
+                      const Icon(
+                        Icons.location_searching_rounded,
+                        color: AppColors.maroon,
+                        size: 17,
                       ),
                     ],
-                  ),
-                ],
-              ),
-            ),
-            const SizedBox(height: 12),
-
-            // Pesan Guru BK
-            Container(
-              padding: const EdgeInsets.all(14),
-              decoration: BoxDecoration(
-                color: Colors.white,
-                borderRadius: BorderRadius.circular(16),
-                border: Border.all(color: AppColors.border),
-              ),
-              child: const Row(
-                children: [
-                  CircleAvatar(
-                    backgroundColor: AppColors.maroonSoft,
-                    child: Icon(Icons.support_agent_rounded,
-                        color: AppColors.maroon),
-                  ),
-                  SizedBox(width: 12),
-                  Expanded(
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      children: [
-                        Text(
-                          'Pesan Guru BK Hari Ini',
-                          style: TextStyle(
-                            fontWeight: FontWeight.w800,
-                            fontSize: 13,
-                          ),
-                        ),
-                        Text(
-                          '"Tetap fokus dan disiplin selama jam sekolah berlangsung."',
-                          style: TextStyle(
-                            color: AppColors.textMuted,
-                            fontSize: 11.5,
-                          ),
-                        ),
-                      ],
-                    ),
                   ),
                 ],
               ),
@@ -1861,9 +2190,14 @@ class _GuruShellState extends State<GuruShell> {
   int index = 0;
 
   Future<void> logout() async {
+    PreslocSession.clear();
     final prefs = await SharedPreferences.getInstance();
     await prefs.remove('presloc_role');
     await prefs.remove('presloc_identity');
+    await prefs.remove('presloc_user_id');
+    await prefs.remove('presloc_nama');
+    await prefs.remove('presloc_kelas');
+    await prefs.remove('presloc_profile_image');
     if (!mounted) return;
     Navigator.of(context).pushAndRemoveUntil(
       MaterialPageRoute(builder: (_) => const LoginScreen()),
@@ -1877,18 +2211,32 @@ class _GuruShellState extends State<GuruShell> {
       GuruDashboard(
         onNavigate: (page) => setState(() => index = page),
         onLogout: logout,
+        onOpenReports: () {
+          Navigator.of(context).push(
+            MaterialPageRoute(builder: (_) => const SemesterReportPage()),
+          );
+        },
       ),
       const ScanPage(),
       const MapPage(),
       const AttendancePage(),
       const WarningPage(),
       const ManageStudentsPage(),
+      ProfilePage(onLogout: logout, role: 'Guru BK'),
     ];
     return Scaffold(
       body: pages[index],
       bottomNavigationBar: _BottomBar(
         index: index,
-        labels: const ['Pantauan', 'Scan', 'Peta Area', 'Presensi', 'Peringatan', 'Siswa'],
+        labels: const [
+          'Pantauan',
+          'Scan',
+          'Peta Area',
+          'Presensi',
+          'Peringatan',
+          'Siswa',
+          'Profil',
+        ],
         icons: const [
           Icons.analytics_outlined,
           Icons.qr_code_scanner_rounded,
@@ -1896,6 +2244,7 @@ class _GuruShellState extends State<GuruShell> {
           Icons.assignment_outlined,
           Icons.notifications_active_outlined,
           Icons.people_alt_outlined,
+          Icons.person_outline_rounded,
         ],
         onTap: (value) => setState(() => index = value),
       ),
@@ -1908,10 +2257,12 @@ class GuruDashboard extends StatefulWidget {
     super.key,
     required this.onNavigate,
     required this.onLogout,
+    required this.onOpenReports,
   });
 
   final ValueChanged<int> onNavigate;
   final VoidCallback onLogout;
+  final VoidCallback onOpenReports;
 
   @override
   State<GuruDashboard> createState() => _GuruDashboardState();
@@ -1921,68 +2272,118 @@ class _GuruDashboardState extends State<GuruDashboard> {
   int hadirCount = 0;
   int diLuarAreaCount = 0;
   int belumAktifCount = 0;
-  String lastUpdateTime = '07.45 WIB';
-  StreamSubscription? _attendanceSub;
-  StreamSubscription? _locationsSub;
+  int totalStudents = 0;
+  bool hasLocationData = false;
+  String guruName = 'Guru BK';
+  String lastUpdateTime = '--:--';
+  String? statsError;
+  bool statsLoading = true;
+  Timer? _statsRefreshTimer;
+  StreamSubscription? _settingsSub;
+  String guruProfileImage = '';
 
   @override
   void initState() {
     super.initState();
+    _loadGuruName();
+    PreslocSession.profile.addListener(_handleProfileChange);
     _loadStats();
+    _statsRefreshTimer = Timer.periodic(const Duration(seconds: 30), (_) {
+      _loadStats();
+    });
+  }
+
+  Future<void> _loadGuruName() async {
+    final prefs = await SharedPreferences.getInstance();
+    if (!mounted) return;
+    final savedName = prefs.getString('presloc_nama')?.trim() ?? '';
+    final savedImage = prefs.getString('presloc_profile_image') ?? '';
+    PreslocSession.updateProfile(
+      name: savedName.isEmpty ? 'Guru BK' : savedName,
+      image: savedImage,
+    );
+    setState(() {
+      guruName = savedName.isEmpty ? 'Guru BK' : savedName;
+      guruProfileImage = savedImage;
+    });
+  }
+
+  void _handleProfileChange() {
+    if (!mounted) return;
+    setState(() {
+      guruName = PreslocSession.profile.value.name.isEmpty
+          ? 'Guru BK'
+          : PreslocSession.profile.value.name;
+      guruProfileImage = PreslocSession.profile.value.image;
+    });
   }
 
   Future<void> _loadStats() async {
     try {
-      final today = todayIsoDate();
-      final usersRes =
-          await supabase.from('users').select().eq('role', 'Siswa');
-      final totalStudents = (usersRes as List).length;
-
-      final attRes = await supabase
-          .from('attendance')
-          .select()
-          .eq('tanggal', today)
-          .not('jam_masuk', 'is', null);
-      final hadir = (attRes as List).length;
-
-      final locRes = await supabase.from('locations').select();
-      final outside = (locRes as List).where((l) {
-        final dist = (l['jarak_meter'] as num?) ?? 0;
-        final st = l['status'] as String? ?? '';
-        return dist > 500 || st == 'Di Luar Area';
+      final data = Map<String, dynamic>.from(
+        await fetchGuruData('dashboard', startDate: DateTime.now()) as Map,
+      );
+      final students =
+          List<Map<String, dynamic>>.from(data['students'] as List);
+      final attendance =
+          List<Map<String, dynamic>>.from(data['attendance'] as List);
+      final locations =
+          List<Map<String, dynamic>>.from(data['locations'] as List);
+      final totalStudents = students.length;
+      final hadir = attendance
+          .where((row) => (row['jam_masuk'] as String?)?.isNotEmpty == true)
+          .length;
+      final geofence = await GeofenceSettings.load();
+      final outside = locations.where((l) {
+        final latitude = (l['latitude'] as num?)?.toDouble();
+        final longitude = (l['longitude'] as num?)?.toDouble();
+        if (latitude == null || longitude == null) return false;
+        final distance = Geolocator.distanceBetween(
+          latitude,
+          longitude,
+          geofence.latitude,
+          geofence.longitude,
+        );
+        return distance > geofence.radiusMeters;
       }).length;
 
       if (!mounted) return;
       setState(() {
-        hadirCount = hadir > 0 ? hadir : 1;
+        hadirCount = hadir;
         diLuarAreaCount = outside;
-        belumAktifCount = (totalStudents - hadir) > 0 ? (totalStudents - hadir) : 0;
+        hasLocationData = locations.isNotEmpty;
+        belumAktifCount =
+            (totalStudents - hadir) > 0 ? (totalStudents - hadir) : 0;
+        this.totalStudents = totalStudents;
         lastUpdateTime = TimeOfDay.now().format(context);
+        statsError = null;
+        statsLoading = false;
       });
 
-      _attendanceSub = supabase
-          .from('attendance')
+      _settingsSub ??= supabase
+          .from('school_settings')
           .stream(primaryKey: ['id'])
-          .listen((_) => _loadStats());
-      _locationsSub = supabase
-          .from('locations')
-          .stream(primaryKey: ['id'])
-          .listen((_) => _loadStats());
-    } catch (_) {
-      // Fallback default display
+          .eq('id', 1)
+          .listen(
+            (_) => _loadStats(),
+            onError: (Object error, StackTrace stackTrace) {
+              debugPrint('Realtime school_settings dashboard gagal: $error');
+            },
+          );
+    } catch (error) {
       if (!mounted) return;
       setState(() {
-        hadirCount = 842;
-        diLuarAreaCount = 18;
-        belumAktifCount = 7;
+        statsError = 'Gagal memuat ringkasan: $error';
+        statsLoading = false;
       });
     }
   }
 
   @override
   void dispose() {
-    _attendanceSub?.cancel();
-    _locationsSub?.cancel();
+    _statsRefreshTimer?.cancel();
+    _settingsSub?.cancel();
+    PreslocSession.profile.removeListener(_handleProfileChange);
     super.dispose();
   }
 
@@ -1997,7 +2398,13 @@ class _GuruDashboardState extends State<GuruDashboard> {
             _TopHeader(
               subtitle: 'PRESENSI & BK',
               title: 'Pantauan BK',
-              initials: 'SR',
+              initials: guruName
+                  .split(RegExp(r'\s+'))
+                  .where((part) => part.isNotEmpty)
+                  .take(2)
+                  .map((part) => part[0])
+                  .join()
+                  .toUpperCase(),
               onLogout: widget.onLogout,
             ),
             const SizedBox(height: 14),
@@ -2024,12 +2431,22 @@ class _GuruDashboardState extends State<GuruDashboard> {
                         decoration: BoxDecoration(
                           color: Colors.white.withValues(alpha: 0.16),
                           borderRadius: BorderRadius.circular(12),
+                          image: guruProfileImage.isEmpty
+                              ? null
+                              : DecorationImage(
+                                  image: MemoryImage(
+                                    base64Decode(guruProfileImage),
+                                  ),
+                                  fit: BoxFit.cover,
+                                ),
                         ),
-                        child: const Icon(
-                          Icons.shield_rounded,
-                          color: Colors.white,
-                          size: 26,
-                        ),
+                        child: guruProfileImage.isEmpty
+                            ? const Icon(
+                                Icons.shield_rounded,
+                                color: Colors.white,
+                                size: 26,
+                              )
+                            : null,
                       ),
                       Positioned(
                         right: -1,
@@ -2047,12 +2464,12 @@ class _GuruDashboardState extends State<GuruDashboard> {
                     ],
                   ),
                   const SizedBox(width: 12),
-                  const Expanded(
+                  Expanded(
                     child: Column(
                       crossAxisAlignment: CrossAxisAlignment.start,
                       children: [
-                        Text(
-                          'SELAMAT PAGI',
+                        const Text(
+                          'SELAMAT DATANG',
                           style: TextStyle(
                             color: Colors.white70,
                             fontSize: 10.5,
@@ -2061,15 +2478,15 @@ class _GuruDashboardState extends State<GuruDashboard> {
                           ),
                         ),
                         Text(
-                          'Ibu Dra. Siti Rahayu',
-                          style: TextStyle(
+                          guruName,
+                          style: const TextStyle(
                             color: Colors.white,
                             fontSize: 16.5,
                             fontWeight: FontWeight.w800,
                           ),
                         ),
-                        Text(
-                          'Koordinator Bimbingan Konseling',
+                        const Text(
+                          'Guru Bimbingan Konseling',
                           style: TextStyle(color: Colors.white70, fontSize: 11),
                         ),
                       ],
@@ -2116,7 +2533,7 @@ class _GuruDashboardState extends State<GuruDashboard> {
                   child: _SummaryCard(
                     value: '$hadirCount',
                     title: 'Hadir di Kelas',
-                    badge: '+94%',
+                    badge: 'Total $totalStudents',
                     badgeBg: AppColors.greenSoft,
                     badgeColor: AppColors.green,
                     icon: Icons.check_circle_outline,
@@ -2127,9 +2544,21 @@ class _GuruDashboardState extends State<GuruDashboard> {
                   child: _SummaryCard(
                     value: '$diLuarAreaCount',
                     title: 'Di Luar Area',
-                    badge: diLuarAreaCount > 0 ? 'Kritis' : 'Aman',
-                    badgeBg: diLuarAreaCount > 0 ? AppColors.redSoft : AppColors.greenSoft,
-                    badgeColor: diLuarAreaCount > 0 ? AppColors.red : AppColors.green,
+                    badge: diLuarAreaCount > 0
+                        ? 'Kritis'
+                        : hasLocationData
+                            ? 'Aman'
+                            : 'Belum ada',
+                    badgeBg: diLuarAreaCount > 0
+                        ? AppColors.redSoft
+                        : hasLocationData
+                            ? AppColors.greenSoft
+                            : AppColors.bg,
+                    badgeColor: diLuarAreaCount > 0
+                        ? AppColors.red
+                        : hasLocationData
+                            ? AppColors.green
+                            : AppColors.textMuted,
                     icon: Icons.warning_amber_rounded,
                   ),
                 ),
@@ -2138,7 +2567,7 @@ class _GuruDashboardState extends State<GuruDashboard> {
                   child: _SummaryCard(
                     value: '$belumAktifCount',
                     title: 'Belum Aktif',
-                    badge: 'Izin',
+                    badge: 'Belum absen',
                     badgeBg: AppColors.amberSoft,
                     badgeColor: AppColors.amber,
                     icon: Icons.assignment_late_outlined,
@@ -2146,57 +2575,97 @@ class _GuruDashboardState extends State<GuruDashboard> {
                 ),
               ],
             ),
+            if (statsError != null) ...[
+              const SizedBox(height: 10),
+              Container(
+                width: double.infinity,
+                padding: const EdgeInsets.all(12),
+                decoration: BoxDecoration(
+                  color: AppColors.redSoft,
+                  borderRadius: BorderRadius.circular(12),
+                ),
+                child: Text(
+                  statsError!,
+                  style: const TextStyle(
+                    color: AppColors.red,
+                    fontSize: 12,
+                  ),
+                ),
+              ),
+            ] else if (statsLoading) ...[
+              const SizedBox(height: 10),
+              const LinearProgressIndicator(),
+            ],
             const SizedBox(height: 16),
 
-            const Text(
-              'Menu Pemantauan BK',
-              style: TextStyle(fontWeight: FontWeight.w800, fontSize: 15),
-            ),
-            const SizedBox(height: 10),
-            GridView.count(
-              crossAxisCount: 2,
-              shrinkWrap: true,
-              physics: const NeverScrollableScrollPhysics(),
-              mainAxisSpacing: 10,
-              crossAxisSpacing: 10,
-              childAspectRatio: 1.18,
+            Row(
+              mainAxisAlignment: MainAxisAlignment.spaceBetween,
               children: [
-                _MenuCard(
-                  icon: Icons.qr_code_scanner_rounded,
-                  title: 'Scan QR Siswa',
-                  subtitle: 'Pindai presensi cepat masuk & pulang',
-                  page: 1,
-                  onTap: widget.onNavigate,
+                const Text(
+                  'Menu Pemantauan BK',
+                  style: TextStyle(fontWeight: FontWeight.w800, fontSize: 15),
                 ),
-                _MenuCard(
-                  icon: Icons.radar_rounded,
-                  title: 'Peta Radius',
-                  subtitle: 'Pantau perimeter geofence real-time',
-                  page: 2,
-                  onTap: widget.onNavigate,
-                ),
-                _MenuCard(
-                  icon: Icons.assignment_rounded,
-                  title: 'Daftar Presensi',
-                  subtitle: 'Data kehadiran per kelas & status',
-                  page: 3,
-                  onTap: widget.onNavigate,
-                ),
-                _MenuCard(
-                  icon: Icons.notifications_active_outlined,
-                  title: 'Log Peringatan',
-                  subtitle: 'Catatan siswa melintas luar zona',
-                  page: 4,
-                  onTap: widget.onNavigate,
-                ),
-                _MenuCard(
-                  icon: Icons.people_alt_rounded,
-                  title: 'Kelola Siswa',
-                  subtitle: 'CRUD & Import Excel (.xlsx)',
-                  page: 5,
-                  onTap: widget.onNavigate,
+                TextButton.icon(
+                  onPressed: widget.onOpenReports,
+                  icon: const Icon(Icons.summarize_outlined, size: 17),
+                  label: const Text('Rekap semester'),
+                  style: TextButton.styleFrom(
+                    foregroundColor: AppColors.maroon,
+                    visualDensity: VisualDensity.compact,
+                  ),
                 ),
               ],
+            ),
+            const SizedBox(height: 10),
+            LayoutBuilder(
+              builder: (context, constraints) {
+                final isWide = constraints.maxWidth >= 700;
+                return GridView.count(
+                  crossAxisCount: isWide ? 3 : 2,
+                  shrinkWrap: true,
+                  physics: const NeverScrollableScrollPhysics(),
+                  mainAxisSpacing: 10,
+                  crossAxisSpacing: 10,
+                  mainAxisExtent: isWide ? 164 : 154,
+                  children: [
+                    _MenuCard(
+                      icon: Icons.qr_code_scanner_rounded,
+                      title: 'Scan QR Siswa',
+                      subtitle: 'Pindai presensi cepat masuk & pulang',
+                      page: 1,
+                      onTap: widget.onNavigate,
+                    ),
+                    _MenuCard(
+                      icon: Icons.radar_rounded,
+                      title: 'Peta Radius',
+                      subtitle: 'Pantau dan atur geofence sekolah',
+                      page: 2,
+                      onTap: widget.onNavigate,
+                    ),
+                    _MenuCard(
+                      icon: Icons.assignment_rounded,
+                      title: 'Daftar Presensi',
+                      subtitle: 'Data kehadiran per kelas & status',
+                      page: 3,
+                      onTap: widget.onNavigate,
+                    ),
+                    _MenuCard(
+                      icon: Icons.notifications_active_outlined,
+                      title: 'Log Peringatan',
+                      subtitle: 'Catatan siswa melintas luar zona',
+                      page: 4,
+                      onTap: widget.onNavigate,
+                    ),
+                    _MenuCard(
+                      icon: Icons.people_alt_rounded,
+                      title: 'Kelola Siswa',
+                      subtitle: 'CRUD & Import Excel (.xlsx)',
+                      page: 5,
+                      onTap: widget.onNavigate,
+                    ),
+                  ],
+                );
+              },
             ),
             const SizedBox(height: 12),
 
@@ -2205,19 +2674,36 @@ class _GuruDashboardState extends State<GuruDashboard> {
               width: double.infinity,
               padding: const EdgeInsets.all(14),
               decoration: BoxDecoration(
-                color: diLuarAreaCount > 0 ? AppColors.redSoft : AppColors.greenSoft,
+                color: diLuarAreaCount > 0
+                    ? AppColors.redSoft
+                    : hasLocationData
+                        ? AppColors.greenSoft
+                        : AppColors.bg,
                 borderRadius: BorderRadius.circular(14),
                 border: Border.all(
-                  color: (diLuarAreaCount > 0 ? AppColors.red : AppColors.green).withValues(alpha: 0.25),
+                  color: (diLuarAreaCount > 0
+                          ? AppColors.red
+                          : hasLocationData
+                              ? AppColors.green
+                              : AppColors.textMuted)
+                      .withValues(alpha: 0.25),
                 ),
               ),
               child: Row(
                 children: [
                   CircleAvatar(
-                    backgroundColor: diLuarAreaCount > 0 ? AppColors.red : AppColors.green,
+                    backgroundColor: diLuarAreaCount > 0
+                        ? AppColors.red
+                        : hasLocationData
+                            ? AppColors.green
+                            : AppColors.textMuted,
                     radius: 18,
                     child: Icon(
-                      diLuarAreaCount > 0 ? Icons.warning_rounded : Icons.check_circle_rounded,
+                      diLuarAreaCount > 0
+                          ? Icons.warning_rounded
+                          : hasLocationData
+                              ? Icons.check_circle_rounded
+                              : Icons.hourglass_empty_rounded,
                       color: Colors.white,
                       size: 18,
                     ),
@@ -2228,9 +2714,17 @@ class _GuruDashboardState extends State<GuruDashboard> {
                       crossAxisAlignment: CrossAxisAlignment.start,
                       children: [
                         Text(
-                          diLuarAreaCount > 0 ? 'PERINGATAN TERKINI' : 'STATUS PERIMETER AMAN',
+                          diLuarAreaCount > 0
+                              ? 'PERINGATAN TERKINI'
+                              : hasLocationData
+                                  ? 'STATUS PERIMETER AMAN'
+                                  : 'MENUNGGU DATA LOKASI',
                           style: TextStyle(
-                            color: diLuarAreaCount > 0 ? AppColors.red : AppColors.green,
+                            color: diLuarAreaCount > 0
+                                ? AppColors.red
+                                : hasLocationData
+                                    ? AppColors.green
+                                    : AppColors.textMuted,
                             fontWeight: FontWeight.w800,
                             fontSize: 10.5,
                           ),
@@ -2238,7 +2732,9 @@ class _GuruDashboardState extends State<GuruDashboard> {
                         Text(
                           diLuarAreaCount > 0
                               ? '$diLuarAreaCount siswa terdeteksi di luar radius sekolah'
-                              : 'Semua siswa berada dalam radius aman sekolah',
+                              : hasLocationData
+                                  ? 'Data lokasi siswa berada dalam radius aman'
+                                  : 'Belum ada data lokasi siswa terbaru',
                           style: const TextStyle(
                             fontSize: 12,
                             fontWeight: FontWeight.w600,
@@ -2255,8 +2751,8 @@ class _GuruDashboardState extends State<GuruDashboard> {
                           horizontal: 12, vertical: 8),
                       minimumSize: Size.zero,
                     ),
-                    child: const Text('Tinjau ->',
-                        style: TextStyle(fontSize: 11)),
+                    child:
+                        const Text('Tinjau ->', style: TextStyle(fontSize: 11)),
                   ),
                 ],
               ),
@@ -2392,7 +2888,8 @@ class _MenuCard extends StatelessWidget {
               subtitle,
               maxLines: 2,
               overflow: TextOverflow.ellipsis,
-              style: const TextStyle(color: AppColors.textMuted, fontSize: 10.5),
+              style:
+                  const TextStyle(color: AppColors.textMuted, fontSize: 10.5),
             ),
           ],
         ),
@@ -2414,8 +2911,8 @@ class ScanPage extends StatefulWidget {
 class _ScanPageState extends State<ScanPage> {
   String mode = 'Masuk';
   String scannedIdentity = '';
-  String scannedStudentName = 'Raditya Nugraha';
-  String scannedStudentInfo = 'Kelas: XII MIPA 1 • NIS: 0064629105';
+  String scannedStudentName = 'Belum ada siswa dipindai';
+  String scannedStudentInfo = '';
   String? scannedStudentId;
   bool saving = false;
   MobileScannerController? scannerController;
@@ -2441,24 +2938,37 @@ class _ScanPageState extends State<ScanPage> {
   Future<void> _onQrDetected(String rawValue) async {
     final parts = rawValue.split('|');
     final nis = parts.length > 1 ? parts[1] : rawValue;
-    setState(() => scannedIdentity = rawValue);
+    setState(() {
+      scannedIdentity = '';
+      scannedStudentId = null;
+      scannedStudentName = 'Memeriksa QR siswa...';
+      scannedStudentInfo = '';
+    });
 
     try {
-      final user = await supabase
-          .from('users')
-          .select()
-          .eq('nis_or_email', nis)
-          .maybeSingle();
+      final result = await fetchGuruData('scan_student', studentNis: nis);
       if (!mounted) return;
-      if (user != null) {
+      if (result is Map) {
+        final user = Map<String, dynamic>.from(result);
         setState(() {
+          scannedIdentity = rawValue;
           scannedStudentId = user['id'] as String?;
           scannedStudentName = user['nama'] as String? ?? 'Siswa';
-          scannedStudentInfo =
-              'Kelas: ${user['kelas'] ?? '-'} • NIS: $nis';
+          scannedStudentInfo = 'Kelas: ${user['kelas'] ?? '-'} • NIS: $nis';
+        });
+      } else {
+        setState(() {
+          scannedStudentName = 'Akun siswa tidak ditemukan';
+          scannedStudentInfo = 'QR tidak terdaftar pada data siswa.';
         });
       }
-    } catch (_) {}
+    } catch (error) {
+      if (!mounted) return;
+      setState(() {
+        scannedStudentName = 'Gagal memeriksa QR';
+        scannedStudentInfo = '$error';
+      });
+    }
   }
 
   Future<void> confirmAttendance() async {
@@ -2468,32 +2978,31 @@ class _ScanPageState extends State<ScanPage> {
       );
       return;
     }
+    if (scannedStudentId == null) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('QR belum terhubung ke akun siswa.')),
+      );
+      return;
+    }
     setState(() => saving = true);
     final attendanceTime = TimeOfDay.now().format(context);
-    final prefs = await SharedPreferences.getInstance();
-    await prefs.setString('presloc_attendance', scannedIdentity);
-    await prefs.setString('presloc_attendance_mode', mode);
-    await prefs.setString('presloc_attendance_time', attendanceTime);
 
     try {
-      if (scannedStudentId != null) {
-        final today = todayIsoDate();
-        final payload = <String, dynamic>{
-          'student_id': scannedStudentId,
-          'tanggal': today,
-          'is_tracking_active': mode == 'Masuk',
-          'updated_at': DateTime.now().toIso8601String(),
-        };
-        if (mode == 'Masuk') {
-          payload['jam_masuk'] = attendanceTime;
-        } else {
-          payload['jam_pulang'] = attendanceTime;
-        }
-        await supabase
-            .from('attendance')
-            .upsert(payload, onConflict: 'student_id,tanggal');
-      }
-    } catch (_) {}
+      await runGuruAction(
+        'attendance',
+        studentId: scannedStudentId,
+        mode: mode,
+        attendanceTime: attendanceTime,
+        attendanceDate: todayIsoDate(),
+      );
+    } catch (error) {
+      if (!mounted) return;
+      setState(() => saving = false);
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text('Presensi gagal disimpan: $error')),
+      );
+      return;
+    }
 
     if (!mounted) return;
     setState(() => saving = false);
@@ -2510,6 +3019,14 @@ class _ScanPageState extends State<ScanPage> {
 
   @override
   Widget build(BuildContext context) {
+    final scannedInitials = scannedStudentName
+        .trim()
+        .split(RegExp(r'\s+'))
+        .where((part) => part.isNotEmpty)
+        .take(2)
+        .map((part) => part[0])
+        .join()
+        .toUpperCase();
     return SafeArea(
       child: SingleChildScrollView(
         padding: const EdgeInsets.fromLTRB(16, 12, 16, 20),
@@ -2519,7 +3036,7 @@ class _ScanPageState extends State<ScanPage> {
             const _TopHeader(
               subtitle: 'PRESENSI & BK',
               title: 'Scan QR Siswa',
-              initials: 'SR',
+              initials: 'BK',
             ),
             const SizedBox(height: 14),
 
@@ -2586,33 +3103,22 @@ class _ScanPageState extends State<ScanPage> {
               child: Stack(
                 children: [
                   if (scannerController == null)
-                    Center(
+                    const Center(
                       child: Padding(
-                        padding: const EdgeInsets.all(20),
+                        padding: EdgeInsets.all(20),
                         child: Column(
                           mainAxisSize: MainAxisSize.min,
                           children: [
-                            const Icon(Icons.qr_code_scanner_rounded,
+                            Icon(Icons.qr_code_scanner_rounded,
                                 color: Colors.white54, size: 54),
-                            const SizedBox(height: 10),
-                            const Text(
-                              'Pemindai kamera tersedia pada Android/iOS',
+                            SizedBox(height: 10),
+                            Text(
+                              'Pemindai QR memerlukan kamera Android/iOS.',
                               textAlign: TextAlign.center,
                               style: TextStyle(
                                 color: Colors.white,
                                 fontWeight: FontWeight.w700,
                               ),
-                            ),
-                            const SizedBox(height: 10),
-                            OutlinedButton(
-                              onPressed: () {
-                                _onQrDetected('PRESLOC|0064629105');
-                              },
-                              style: OutlinedButton.styleFrom(
-                                foregroundColor: Colors.white,
-                                side: const BorderSide(color: Colors.white54),
-                              ),
-                              child: const Text('Simulasi Scan QR (Web/PC)'),
                             ),
                           ],
                         ),
@@ -2648,13 +3154,21 @@ class _ScanPageState extends State<ScanPage> {
                         color: Colors.black54,
                         borderRadius: BorderRadius.circular(20),
                       ),
-                      child: const Row(
+                      child: Row(
                         children: [
-                          Icon(Icons.circle, color: AppColors.green, size: 9),
-                          SizedBox(width: 6),
+                          Icon(
+                            Icons.circle,
+                            color: scannerController == null
+                                ? AppColors.textMuted
+                                : AppColors.green,
+                            size: 9,
+                          ),
+                          const SizedBox(width: 6),
                           Text(
-                            'KAMERA AKTIF',
-                            style: TextStyle(
+                            scannerController == null
+                                ? 'KAMERA TIDAK TERSEDIA'
+                                : 'KAMERA AKTIF',
+                            style: const TextStyle(
                               color: Colors.white,
                               fontSize: 10.5,
                               fontWeight: FontWeight.w700,
@@ -2681,12 +3195,12 @@ class _ScanPageState extends State<ScanPage> {
                 children: [
                   Row(
                     children: [
-                      const CircleAvatar(
+                      CircleAvatar(
                         radius: 22,
                         backgroundColor: AppColors.maroonSoft,
                         child: Text(
-                          'RN',
-                          style: TextStyle(
+                          scannedInitials.isEmpty ? 'QR' : scannedInitials,
+                          style: const TextStyle(
                             color: AppColors.maroon,
                             fontWeight: FontWeight.w800,
                           ),
@@ -2843,50 +3357,44 @@ class _AttendancePageState extends State<AttendancePage> {
   String selectedFilter = 'Semua';
   List<Map<String, dynamic>> studentList = [];
   bool loading = true;
-  StreamSubscription? _attSub;
-
-  final fallbackStudents = const [
-    ('BP', 'Bagas Pratama', '06:45', 'Hadir', true),
-    ('DN', 'Dina Novita', '06:52', 'Di Luar Area', false),
-    ('FA', 'Fajar Alamsyah', '--:--', 'Belum Absen', null),
-    ('SA', 'Salma Aulia', '06:40', 'Hadir', true),
-    ('RP', 'Rizky Perdana', '07:10', 'Tidak Terpantau', false),
-  ];
+  String? errorMessage;
+  Timer? _refreshTimer;
 
   @override
   void initState() {
     super.initState();
     _fetchAttendance();
+    _refreshTimer = Timer.periodic(const Duration(seconds: 30), (_) {
+      _fetchAttendance();
+    });
   }
 
   Future<void> _fetchAttendance() async {
     try {
-      final today = todayIsoDate();
-      final usersRes = await supabase
-          .from('users')
-          .select()
-          .eq('role', 'Siswa')
-          .order('nama', ascending: true);
-
-      final attRes = await supabase
-          .from('attendance')
-          .select()
-          .eq('tanggal', today);
-
-      final locRes = await supabase.from('locations').select();
+      final data = Map<String, dynamic>.from(
+        await fetchGuruData(
+          'attendance_today',
+          startDate: DateTime.now(),
+        ) as Map,
+      );
+      final usersRes =
+          List<Map<String, dynamic>>.from(data['students'] as List);
+      final attRes =
+          List<Map<String, dynamic>>.from(data['attendance'] as List);
+      final locRes = List<Map<String, dynamic>>.from(data['locations'] as List);
 
       final attMap = <String, Map<String, dynamic>>{};
-      for (final a in (attRes as List)) {
-        attMap[a['student_id'] as String] = a as Map<String, dynamic>;
+      for (final a in attRes) {
+        attMap[a['student_id'] as String] = a;
       }
 
       final locMap = <String, Map<String, dynamic>>{};
-      for (final l in (locRes as List)) {
-        locMap[l['student_id'] as String] = l as Map<String, dynamic>;
+      for (final l in locRes) {
+        locMap[l['student_id'] as String] = l;
       }
 
       final List<Map<String, dynamic>> combined = [];
-      for (final u in (usersRes as List)) {
+      for (final u in usersRes) {
         final id = u['id'] as String;
         final nama = u['nama'] as String? ?? 'Siswa';
         final att = attMap[id];
@@ -2920,7 +3428,12 @@ class _AttendancePageState extends State<AttendancePage> {
           isOk = null;
         }
 
-        final initials = nama.trim().split(' ').map((p) => p.isNotEmpty ? p[0] : '').take(2).join();
+        final initials = nama
+            .trim()
+            .split(' ')
+            .map((p) => p.isNotEmpty ? p[0] : '')
+            .take(2)
+            .join();
 
         combined.add({
           'initials': initials.isEmpty ? 'S' : initials,
@@ -2936,39 +3449,35 @@ class _AttendancePageState extends State<AttendancePage> {
       setState(() {
         studentList = combined;
         loading = false;
+        errorMessage = null;
       });
-
-      _attSub = supabase
-          .from('attendance')
-          .stream(primaryKey: ['id'])
-          .listen((_) => _fetchAttendance());
-    } catch (_) {
+    } catch (error) {
       if (!mounted) return;
-      setState(() => loading = false);
+      setState(() {
+        loading = false;
+        errorMessage = 'Gagal memuat data presensi: $error';
+      });
     }
   }
 
   @override
   void dispose() {
     searchController.dispose();
-    _attSub?.cancel();
+    _refreshTimer?.cancel();
     super.dispose();
   }
 
   @override
   Widget build(BuildContext context) {
-    // If supabase returned real students, use them; otherwise use fallback
-    final displayItems = studentList.isNotEmpty
-        ? studentList.map((s) {
-            return (
-              s['initials'] as String,
-              s['nama'] as String,
-              s['jam'] as String,
-              s['status'] as String,
-              s['isOk'] as bool?,
-            );
-          }).toList()
-        : fallbackStudents;
+    final displayItems = studentList.map((s) {
+      return (
+        s['initials'] as String,
+        s['nama'] as String,
+        s['jam'] as String,
+        s['status'] as String,
+        s['isOk'] as bool?,
+      );
+    }).toList();
 
     final filtered = displayItems.where((item) {
       final matchesQuery =
@@ -3068,100 +3577,488 @@ class _AttendancePageState extends State<AttendancePage> {
           ),
           const SizedBox(height: 8),
           Expanded(
-            child: ListView.separated(
-              padding: const EdgeInsets.fromLTRB(16, 4, 16, 16),
-              itemCount: filtered.length,
-              separatorBuilder: (_, __) => const SizedBox(height: 8),
-              itemBuilder: (_, index) {
-                final item = filtered[index];
-                final isAlert = item.$5 == false;
-                final isOk = item.$5 == true;
-                return Container(
-                  padding: const EdgeInsets.all(14),
-                  decoration: BoxDecoration(
-                    color: Colors.white,
-                    borderRadius: BorderRadius.circular(16),
-                    border: Border.all(
-                      color: isAlert
-                          ? AppColors.red.withValues(alpha: 0.4)
-                          : AppColors.border,
-                    ),
-                  ),
-                  child: Row(
-                    children: [
-                      CircleAvatar(
-                        backgroundColor: isAlert
-                            ? AppColors.redSoft
-                            : isOk
-                                ? AppColors.greenSoft
-                                : AppColors.bg,
-                        child: Text(
-                          item.$1,
-                          style: TextStyle(
-                            color: isAlert
-                                ? AppColors.red
-                                : isOk
-                                    ? AppColors.green
-                                    : AppColors.textMuted,
-                            fontWeight: FontWeight.w800,
-                            fontSize: 12,
+            child: loading
+                ? const Center(child: CircularProgressIndicator())
+                : errorMessage != null
+                    ? Center(
+                        child: Padding(
+                          padding: const EdgeInsets.all(24),
+                          child: Text(
+                            errorMessage!,
+                            textAlign: TextAlign.center,
                           ),
                         ),
-                      ),
-                      const SizedBox(width: 12),
-                      Expanded(
-                        child: Column(
-                          crossAxisAlignment: CrossAxisAlignment.start,
-                          children: [
-                            Text(
-                              item.$2,
-                              style: const TextStyle(
-                                fontWeight: FontWeight.w800,
-                                fontSize: 14,
-                              ),
-                            ),
-                            const SizedBox(height: 2),
-                            Text(
-                              'Masuk: ${item.$3} WIB',
-                              style: const TextStyle(
-                                color: AppColors.textMuted,
-                                fontSize: 11.5,
-                              ),
-                            ),
-                          ],
-                        ),
-                      ),
-                      Container(
-                        padding: const EdgeInsets.symmetric(
-                            horizontal: 10, vertical: 5),
-                        decoration: BoxDecoration(
-                          color: isAlert
-                              ? AppColors.redSoft
-                              : isOk
-                                  ? AppColors.greenSoft
-                                  : AppColors.bg,
-                          borderRadius: BorderRadius.circular(20),
-                        ),
-                        child: Text(
-                          item.$4,
-                          style: TextStyle(
-                            color: isAlert
-                                ? AppColors.red
-                                : isOk
-                                    ? AppColors.green
-                                    : AppColors.textMuted,
-                            fontSize: 11,
-                            fontWeight: FontWeight.w800,
+                      )
+                    : filtered.isEmpty
+                        ? const Center(
+                            child: Text('Belum ada data sesuai pencarian.'),
+                          )
+                        : ListView.separated(
+                            padding: const EdgeInsets.fromLTRB(16, 4, 16, 16),
+                            itemCount: filtered.length,
+                            separatorBuilder: (_, __) =>
+                                const SizedBox(height: 8),
+                            itemBuilder: (_, index) {
+                              final item = filtered[index];
+                              final isAlert = item.$5 == false;
+                              final isOk = item.$5 == true;
+                              return Container(
+                                padding: const EdgeInsets.all(14),
+                                decoration: BoxDecoration(
+                                  color: Colors.white,
+                                  borderRadius: BorderRadius.circular(16),
+                                  border: Border.all(
+                                    color: isAlert
+                                        ? AppColors.red.withValues(alpha: 0.4)
+                                        : AppColors.border,
+                                  ),
+                                ),
+                                child: Row(
+                                  children: [
+                                    CircleAvatar(
+                                      backgroundColor: isAlert
+                                          ? AppColors.redSoft
+                                          : isOk
+                                              ? AppColors.greenSoft
+                                              : AppColors.bg,
+                                      child: Text(
+                                        item.$1,
+                                        style: TextStyle(
+                                          color: isAlert
+                                              ? AppColors.red
+                                              : isOk
+                                                  ? AppColors.green
+                                                  : AppColors.textMuted,
+                                          fontWeight: FontWeight.w800,
+                                          fontSize: 12,
+                                        ),
+                                      ),
+                                    ),
+                                    const SizedBox(width: 12),
+                                    Expanded(
+                                      child: Column(
+                                        crossAxisAlignment:
+                                            CrossAxisAlignment.start,
+                                        children: [
+                                          Text(
+                                            item.$2,
+                                            style: const TextStyle(
+                                              fontWeight: FontWeight.w800,
+                                              fontSize: 14,
+                                            ),
+                                          ),
+                                          const SizedBox(height: 2),
+                                          Text(
+                                            'Masuk: ${item.$3} WIB',
+                                            style: const TextStyle(
+                                              color: AppColors.textMuted,
+                                              fontSize: 11.5,
+                                            ),
+                                          ),
+                                        ],
+                                      ),
+                                    ),
+                                    Container(
+                                      padding: const EdgeInsets.symmetric(
+                                          horizontal: 10, vertical: 5),
+                                      decoration: BoxDecoration(
+                                        color: isAlert
+                                            ? AppColors.redSoft
+                                            : isOk
+                                                ? AppColors.greenSoft
+                                                : AppColors.bg,
+                                        borderRadius: BorderRadius.circular(20),
+                                      ),
+                                      child: Text(
+                                        item.$4,
+                                        style: TextStyle(
+                                          color: isAlert
+                                              ? AppColors.red
+                                              : isOk
+                                                  ? AppColors.green
+                                                  : AppColors.textMuted,
+                                          fontSize: 11,
+                                          fontWeight: FontWeight.w800,
+                                        ),
+                                      ),
+                                    ),
+                                  ],
+                                ),
+                              );
+                            },
                           ),
-                        ),
-                      ),
-                    ],
-                  ),
-                );
-              },
-            ),
           ),
         ],
+      ),
+    );
+  }
+}
+
+class AttendanceSemester {
+  const AttendanceSemester({
+    required this.academicYearStart,
+    required this.term,
+  });
+
+  final int academicYearStart;
+  final int term;
+
+  String get label => term == 1
+      ? 'Ganjil $academicYearStart/${academicYearStart + 1}'
+      : 'Genap $academicYearStart/${academicYearStart + 1}';
+
+  DateTime get start => term == 1
+      ? DateTime(academicYearStart, 7)
+      : DateTime(academicYearStart + 1);
+
+  DateTime get end => term == 1
+      ? DateTime(academicYearStart, 12, 31)
+      : DateTime(academicYearStart + 1, 6, 30);
+
+  String get id => '$academicYearStart-$term';
+}
+
+class SemesterReportPage extends StatefulWidget {
+  const SemesterReportPage({super.key});
+
+  @override
+  State<SemesterReportPage> createState() => _SemesterReportPageState();
+}
+
+class _SemesterReportPageState extends State<SemesterReportPage> {
+  late final List<AttendanceSemester> semesters = _buildSemesters();
+  late AttendanceSemester selectedSemester = semesters.first;
+  String selectedClass = 'Semua kelas';
+  List<String> classes = [];
+  List<Map<String, dynamic>> students = [];
+  List<Map<String, dynamic>> attendanceRows = [];
+  bool loading = true;
+  String? errorMessage;
+
+  List<AttendanceSemester> _buildSemesters() {
+    final now = DateTime.now();
+    final currentYearStart = now.month >= 7 ? now.year : now.year - 1;
+    final currentTerm = now.month >= 7 ? 1 : 2;
+    final result = <AttendanceSemester>[];
+    for (var year = currentYearStart; year >= currentYearStart - 5; year--) {
+      result.add(AttendanceSemester(academicYearStart: year, term: 1));
+      if (year != currentYearStart || currentTerm == 2) {
+        result.add(AttendanceSemester(academicYearStart: year, term: 2));
+      }
+    }
+    return result;
+  }
+
+  @override
+  void initState() {
+    super.initState();
+    _loadReport();
+  }
+
+  Future<void> _loadReport() async {
+    setState(() {
+      loading = true;
+      errorMessage = null;
+    });
+    try {
+      final result = Map<String, dynamic>.from(
+        await fetchGuruData(
+          'report',
+          startDate: selectedSemester.start,
+          endDate: selectedSemester.end,
+        ) as Map,
+      );
+      final userRows =
+          List<Map<String, dynamic>>.from(result['students'] as List);
+      final classNames = userRows
+          .map((student) => student['kelas'] as String? ?? '')
+          .where((name) => name.isNotEmpty)
+          .toSet()
+          .toList()
+        ..sort();
+      final attendanceResult =
+          List<Map<String, dynamic>>.from(result['attendance'] as List);
+
+      if (!mounted) return;
+      setState(() {
+        classes = classNames;
+        if (selectedClass != 'Semua kelas' &&
+            !classNames.contains(selectedClass)) {
+          selectedClass = 'Semua kelas';
+        }
+        students = userRows;
+        attendanceRows = attendanceResult;
+        loading = false;
+      });
+    } catch (error) {
+      if (!mounted) return;
+      setState(() {
+        loading = false;
+        errorMessage = 'Rekap tidak dapat dimuat: $error';
+      });
+    }
+  }
+
+  String todayDate(DateTime date) =>
+      '${date.year}-${date.month.toString().padLeft(2, '0')}-'
+      '${date.day.toString().padLeft(2, '0')}';
+
+  List<Map<String, dynamic>> get filteredStudents {
+    final countByStudent = <String, int>{};
+    for (final row in attendanceRows) {
+      final studentId = row['student_id'] as String?;
+      final checkIn = row['jam_masuk'] as String?;
+      if (studentId != null && checkIn != null && checkIn.isNotEmpty) {
+        countByStudent.update(studentId, (count) => count + 1,
+            ifAbsent: () => 1);
+      }
+    }
+    return students.where((student) {
+      return selectedClass == 'Semua kelas' ||
+          student['kelas'] == selectedClass;
+    }).map((student) {
+      return {
+        ...student,
+        'jumlah_presensi': countByStudent[student['id']] ?? 0,
+      };
+    }).toList();
+  }
+
+  int get totalCheckIns => filteredStudents.fold<int>(
+        0,
+        (total, student) => total + (student['jumlah_presensi'] as int),
+      );
+
+  Future<void> _exportReport() async {
+    final excel = xl.Excel.createExcel();
+    final sheet = excel['Rekap Semester'];
+    sheet.appendRow([
+      xl.TextCellValue('Rekap Presensi Semester'),
+      xl.TextCellValue(selectedSemester.label),
+    ]);
+    sheet.appendRow([
+      xl.TextCellValue('Kelas'),
+      xl.TextCellValue(selectedClass),
+    ]);
+    sheet.appendRow([
+      xl.TextCellValue('Nama siswa'),
+      xl.TextCellValue('NIS / Email'),
+      xl.TextCellValue('Kelas'),
+      xl.TextCellValue('Hari tercatat hadir'),
+    ]);
+    for (final student in filteredStudents) {
+      sheet.appendRow([
+        xl.TextCellValue(student['nama'] as String? ?? '-'),
+        xl.TextCellValue(student['nis_or_email'] as String? ?? '-'),
+        xl.TextCellValue(student['kelas'] as String? ?? '-'),
+        xl.IntCellValue(student['jumlah_presensi'] as int),
+      ]);
+    }
+
+    final bytes = excel.encode();
+    if (bytes == null) {
+      throw StateError('Berkas Excel gagal dibuat.');
+    }
+    try {
+      final result = await FilePicker.platform.saveFile(
+        dialogTitle: 'Simpan rekap presensi',
+        fileName: 'rekap-presensi-${selectedSemester.id}.xlsx',
+        type: FileType.custom,
+        allowedExtensions: const ['xlsx'],
+        bytes: Uint8List.fromList(bytes),
+      );
+      if (result != null && mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(content: Text('Rekap Excel berhasil disimpan')),
+        );
+      }
+    } catch (error) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text('Gagal menyimpan rekap: $error')),
+      );
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final reportStudents = filteredStudents;
+    return Scaffold(
+      appBar: AppBar(
+        title: const Text('Rekap Absensi Semester'),
+        foregroundColor: Colors.white,
+        backgroundColor: AppColors.maroon,
+      ),
+      body: SafeArea(
+        child: Column(
+          children: [
+            Padding(
+              padding: const EdgeInsets.fromLTRB(16, 16, 16, 8),
+              child: Row(
+                children: [
+                  Expanded(
+                    child: DropdownButtonFormField<AttendanceSemester>(
+                      initialValue: selectedSemester,
+                      decoration: const InputDecoration(
+                        labelText: 'Semester',
+                        border: OutlineInputBorder(),
+                      ),
+                      items: semesters
+                          .map((semester) => DropdownMenuItem(
+                                value: semester,
+                                child: Text(semester.label),
+                              ))
+                          .toList(),
+                      onChanged: (semester) {
+                        if (semester == null) return;
+                        setState(() => selectedSemester = semester);
+                        _loadReport();
+                      },
+                    ),
+                  ),
+                  const SizedBox(width: 10),
+                  Expanded(
+                    child: DropdownButtonFormField<String>(
+                      initialValue: selectedClass,
+                      decoration: const InputDecoration(
+                        labelText: 'Kelas',
+                        border: OutlineInputBorder(),
+                      ),
+                      items: [
+                        'Semua kelas',
+                        ...classes,
+                      ]
+                          .map((name) => DropdownMenuItem(
+                                value: name,
+                                child:
+                                    Text(name, overflow: TextOverflow.ellipsis),
+                              ))
+                          .toList(),
+                      onChanged: (name) {
+                        if (name != null) setState(() => selectedClass = name);
+                      },
+                    ),
+                  ),
+                ],
+              ),
+            ),
+            Padding(
+              padding: const EdgeInsets.fromLTRB(16, 4, 16, 12),
+              child: Row(
+                children: [
+                  Expanded(
+                    child: _SummaryCard(
+                      value: '${reportStudents.length}',
+                      title: 'Siswa',
+                      badge: selectedSemester.term == 1 ? 'Ganjil' : 'Genap',
+                      badgeBg: AppColors.maroonSoft,
+                      badgeColor: AppColors.maroon,
+                      icon: Icons.groups_2_outlined,
+                    ),
+                  ),
+                  const SizedBox(width: 8),
+                  Expanded(
+                    child: _SummaryCard(
+                      value: '$totalCheckIns',
+                      title: 'Presensi tercatat',
+                      badge: 'Semester',
+                      badgeBg: AppColors.greenSoft,
+                      badgeColor: AppColors.green,
+                      icon: Icons.event_available_outlined,
+                    ),
+                  ),
+                ],
+              ),
+            ),
+            Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 16),
+              child: SizedBox(
+                width: double.infinity,
+                child: FilledButton.icon(
+                  onPressed: loading ? null : _exportReport,
+                  icon: const Icon(Icons.download_rounded),
+                  label: const Text('Unduh laporan Excel'),
+                  style: FilledButton.styleFrom(
+                    backgroundColor: AppColors.maroon,
+                  ),
+                ),
+              ),
+            ),
+            const SizedBox(height: 8),
+            if (loading)
+              const Expanded(child: Center(child: CircularProgressIndicator()))
+            else if (errorMessage != null)
+              Expanded(
+                child: Center(
+                  child: Padding(
+                    padding: const EdgeInsets.all(24),
+                    child: Text(errorMessage!, textAlign: TextAlign.center),
+                  ),
+                ),
+              )
+            else if (reportStudents.isEmpty)
+              const Expanded(
+                child: Center(
+                    child: Text('Belum ada data siswa untuk kelas ini.')),
+              )
+            else
+              Expanded(
+                child: ListView.separated(
+                  padding: const EdgeInsets.fromLTRB(16, 8, 16, 20),
+                  itemCount: reportStudents.length,
+                  separatorBuilder: (_, __) => const SizedBox(height: 8),
+                  itemBuilder: (context, index) {
+                    final student = reportStudents[index];
+                    final count = student['jumlah_presensi'] as int;
+                    return Container(
+                      padding: const EdgeInsets.all(14),
+                      decoration: BoxDecoration(
+                        color: Colors.white,
+                        borderRadius: BorderRadius.circular(14),
+                        border: Border.all(color: AppColors.border),
+                      ),
+                      child: Row(
+                        children: [
+                          const CircleAvatar(
+                            backgroundColor: AppColors.maroonSoft,
+                            child: Icon(Icons.person, color: AppColors.maroon),
+                          ),
+                          const SizedBox(width: 12),
+                          Expanded(
+                            child: Column(
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              children: [
+                                Text(
+                                  student['nama'] as String? ?? 'Siswa',
+                                  style: const TextStyle(
+                                    fontWeight: FontWeight.w800,
+                                  ),
+                                ),
+                                Text(
+                                  '${student['kelas'] ?? '-'} • ${student['nis_or_email'] ?? '-'}',
+                                  style: const TextStyle(
+                                    color: AppColors.textMuted,
+                                    fontSize: 11,
+                                  ),
+                                ),
+                              ],
+                            ),
+                          ),
+                          Text(
+                            '$count hari',
+                            style: const TextStyle(
+                              color: AppColors.maroon,
+                              fontWeight: FontWeight.w800,
+                            ),
+                          ),
+                        ],
+                      ),
+                    );
+                  },
+                ),
+              ),
+          ],
+        ),
       ),
     );
   }
@@ -3179,63 +4076,97 @@ class MapPage extends StatefulWidget {
 
 class _MapPageState extends State<MapPage> {
   final MapController _mapController = MapController();
+  GeofenceSettings geofence = const GeofenceSettings();
   Position? position;
   bool loadingLocation = false;
-  String locationStatus = 'Lokasi peta aktif';
+  String locationStatus = 'Belum ada data lokasi siswa';
+  String? locationsError;
   List<Map<String, dynamic>> trackedStudents = [];
   int selectedIndex = 0;
-  StreamSubscription? _locSub;
-
-  final List<Map<String, dynamic>> fallbackMarkers = [
-    {
-      'nama': 'Ahmad Fauzan',
-      'nis': '0064629105',
-      'kelas': 'XII MIPA 2',
-      'initials': 'AF',
-      'latitude': schoolLat + 0.0018,
-      'longitude': schoolLng + 0.0015,
-      'jarak_meter': 280,
-      'status': 'Aman',
-      'updated_at': 'Baru saja',
-    },
-    {
-      'nama': 'Dina Novita',
-      'nis': '006283411',
-      'kelas': 'XII MIPA 1',
-      'initials': 'DN',
-      'latitude': schoolLat - 0.0055,
-      'longitude': schoolLng - 0.0042,
-      'jarak_meter': 640,
-      'status': 'Di Luar Area',
-      'updated_at': '3 menit lalu',
-    },
-  ];
+  Timer? _locationsRefreshTimer;
+  StreamSubscription? _settingsSub;
 
   @override
   void initState() {
     super.initState();
+    _loadGeofenceSettings();
     _fetchLocations();
+    _locationsRefreshTimer =
+        Timer.periodic(const Duration(seconds: 30), (_) => _fetchLocations());
+    _subscribeToGeofenceSettings();
+  }
+
+  void _subscribeToGeofenceSettings() {
+    try {
+      _settingsSub = supabase
+          .from('school_settings')
+          .stream(primaryKey: ['id'])
+          .eq('id', 1)
+          .listen(
+            (rows) async {
+              if (rows.isEmpty) return;
+              final settings = GeofenceSettings.fromRow(rows.first);
+              await settings.cacheLocally();
+              if (!mounted) return;
+              setState(() {
+                geofence = settings;
+                locationStatus = 'Pengaturan sekolah diperbarui';
+              });
+              _mapController.move(
+                ll.LatLng(settings.latitude, settings.longitude),
+                15.5,
+              );
+              await _fetchLocations();
+            },
+            onError: (Object error, StackTrace stackTrace) {
+              debugPrint('Realtime school_settings gagal: $error');
+            },
+          );
+    } catch (error) {
+      debugPrint('Tidak dapat berlangganan school_settings: $error');
+    }
+  }
+
+  Future<void> _loadGeofenceSettings() async {
+    final settings = await GeofenceSettings.load();
+    if (!mounted) return;
+    setState(() => geofence = settings);
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted) return;
+      _mapController.move(
+        ll.LatLng(settings.latitude, settings.longitude),
+        15.2,
+      );
+    });
   }
 
   Future<void> _fetchLocations() async {
     try {
-      final locs = await supabase.from('locations').select();
-      final users = await supabase.from('users').select().eq('role', 'Siswa');
-      final userMap = <String, Map<String, dynamic>>{};
-      for (final u in (users as List)) {
-        userMap[u['id'] as String] = u as Map<String, dynamic>;
-      }
+      final settings = await GeofenceSettings.load();
+      final locs = await fetchGuruData('locations') as List;
 
       final List<Map<String, dynamic>> list = [];
-      for (final l in (locs as List)) {
+      for (final rawLocation in locs) {
+        final l = Map<String, dynamic>.from(rawLocation as Map);
         final sid = l['student_id'] as String;
-        final u = userMap[sid];
-        final nama = u?['nama'] as String? ?? 'Siswa';
-        final nis = u?['nis_or_email'] as String? ?? '0064629105';
-        final kelas = u?['kelas'] as String? ?? 'XII MIPA';
-        final dist = (l['jarak_meter'] as num?)?.toInt() ?? 0;
-        final status = l['status'] as String? ?? (dist <= 500 ? 'Aman' : 'Di Luar Area');
-        final initials = nama.trim().split(' ').map((p) => p.isNotEmpty ? p[0] : '').take(2).join();
+        final nama = l['nama'] as String? ?? 'Siswa';
+        final nis = l['nis_or_email'] as String? ?? '';
+        final kelas = l['kelas'] as String? ?? '';
+        final latitude = (l['latitude'] as num).toDouble();
+        final longitude = (l['longitude'] as num).toDouble();
+        final dist = Geolocator.distanceBetween(
+          latitude,
+          longitude,
+          settings.latitude,
+          settings.longitude,
+        ).round();
+        final status = dist <= settings.radiusMeters ? 'Aman' : 'Di Luar Area';
+        final initials = nama
+            .trim()
+            .split(' ')
+            .map((p) => p.isNotEmpty ? p[0] : '')
+            .take(2)
+            .join();
 
         list.add({
           'student_id': sid,
@@ -3243,8 +4174,8 @@ class _MapPageState extends State<MapPage> {
           'nis': nis,
           'kelas': kelas,
           'initials': initials.isEmpty ? 'S' : initials,
-          'latitude': (l['latitude'] as num).toDouble(),
-          'longitude': (l['longitude'] as num).toDouble(),
+          'latitude': latitude,
+          'longitude': longitude,
           'jarak_meter': dist,
           'status': status,
           'updated_at': l['updated_at'] ?? '',
@@ -3253,22 +4184,29 @@ class _MapPageState extends State<MapPage> {
 
       if (!mounted) return;
       setState(() {
+        geofence = settings;
         trackedStudents = list;
+        locationsError = null;
         if (list.isNotEmpty) {
-          locationStatus = 'GPS riil sinkron (${TimeOfDay.now().format(context)})';
+          locationStatus =
+              'GPS riil sinkron (${TimeOfDay.now().format(context)})';
+        } else {
+          locationStatus = 'Belum ada data lokasi siswa';
         }
       });
-
-      _locSub = supabase
-          .from('locations')
-          .stream(primaryKey: ['id'])
-          .listen((_) => _fetchLocations());
-    } catch (_) {}
+    } catch (error) {
+      if (!mounted) return;
+      setState(() {
+        locationsError = 'Gagal memuat lokasi siswa: $error';
+        locationStatus = 'Data lokasi tidak dapat dimuat';
+      });
+    }
   }
 
   @override
   void dispose() {
-    _locSub?.cancel();
+    _locationsRefreshTimer?.cancel();
+    _settingsSub?.cancel();
     super.dispose();
   }
 
@@ -3307,12 +4245,178 @@ class _MapPageState extends State<MapPage> {
       loadingLocation = false;
       locationStatus = 'Lokasi diperbarui (${TimeOfDay.now().format(context)})';
     });
-    _mapController.move(
-        ll.LatLng(current.latitude, current.longitude), 16.0);
+    _mapController.move(ll.LatLng(current.latitude, current.longitude), 16.0);
   }
 
   void _recenterSchool() => _mapController.move(
-      const ll.LatLng(schoolLat, schoolLng), 15.5);
+      ll.LatLng(geofence.latitude, geofence.longitude), 15.5);
+
+  Future<void> _editGeofence() async {
+    final schoolNameController = TextEditingController(
+      text: geofence.schoolName == defaultSchoolName ? '' : geofence.schoolName,
+    );
+    final latitudeController =
+        TextEditingController(text: geofence.latitude.toString());
+    final longitudeController =
+        TextEditingController(text: geofence.longitude.toString());
+    final radiusController =
+        TextEditingController(text: geofence.radiusMeters.toString());
+    final passwordController = TextEditingController();
+
+    try {
+      final result = await showDialog<(GeofenceSettings, String)>(
+        context: context,
+        builder: (dialogContext) => AlertDialog(
+          title: const Text('Atur radius sekolah'),
+          content: SingleChildScrollView(
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                TextField(
+                  controller: schoolNameController,
+                  textCapitalization: TextCapitalization.words,
+                  decoration: const InputDecoration(
+                    labelText: 'Nama sekolah',
+                    hintText: 'Masukkan nama sekolah',
+                  ),
+                ),
+                TextField(
+                  controller: latitudeController,
+                  keyboardType: const TextInputType.numberWithOptions(
+                      decimal: true, signed: true),
+                  decoration: const InputDecoration(
+                    labelText: 'Latitude',
+                    hintText: '-5.3687',
+                  ),
+                ),
+                TextField(
+                  controller: longitudeController,
+                  keyboardType: const TextInputType.numberWithOptions(
+                      decimal: true, signed: true),
+                  decoration: const InputDecoration(
+                    labelText: 'Longitude',
+                    hintText: '105.2247',
+                  ),
+                ),
+                TextField(
+                  controller: radiusController,
+                  keyboardType: TextInputType.number,
+                  decoration: const InputDecoration(
+                    labelText: 'Radius aman (meter)',
+                    hintText: '500',
+                  ),
+                ),
+                TextField(
+                  controller: passwordController,
+                  obscureText: true,
+                  decoration: const InputDecoration(
+                    labelText: 'Kata sandi Guru BK',
+                    helperText: 'Verifikasi akun diperlukan untuk menyimpan.',
+                  ),
+                ),
+                const SizedBox(height: 8),
+                const Text(
+                  'Perubahan disimpan bersama dan digunakan oleh seluruh '
+                  'perangkat yang terhubung.',
+                  style: TextStyle(
+                    color: AppColors.textMuted,
+                    fontSize: 12,
+                  ),
+                ),
+              ],
+            ),
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(dialogContext),
+              child: const Text('Batal'),
+            ),
+            FilledButton(
+              onPressed: () {
+                final latitude =
+                    double.tryParse(latitudeController.text.trim());
+                final longitude =
+                    double.tryParse(longitudeController.text.trim());
+                final radius = int.tryParse(radiusController.text.trim());
+                final schoolName = schoolNameController.text.trim();
+                if (schoolName.isEmpty ||
+                    latitude == null ||
+                    latitude < -90 ||
+                    latitude > 90 ||
+                    longitude == null ||
+                    longitude < -180 ||
+                    longitude > 180 ||
+                    radius == null ||
+                    radius < 1 ||
+                    radius > 100000 ||
+                    passwordController.text.isEmpty) {
+                  ScaffoldMessenger.of(dialogContext).showSnackBar(
+                    const SnackBar(
+                      content: Text(
+                        'Isi nama sekolah, koordinat valid, radius 1–100.000 '
+                        'meter, dan kata sandi Guru BK.',
+                      ),
+                    ),
+                  );
+                  return;
+                }
+                Navigator.pop(
+                  dialogContext,
+                  (
+                    GeofenceSettings(
+                      latitude: latitude,
+                      longitude: longitude,
+                      radiusMeters: radius,
+                      schoolName: schoolName,
+                    ),
+                    passwordController.text,
+                  ),
+                );
+              },
+              style: FilledButton.styleFrom(
+                backgroundColor: AppColors.maroon,
+              ),
+              child: const Text('Simpan'),
+            ),
+          ],
+        ),
+      );
+      if (result == null) return;
+      final (settings, password) = result;
+      final prefs = await SharedPreferences.getInstance();
+      final identity = prefs.getString('presloc_identity') ?? '';
+      if (identity.isEmpty) {
+        throw StateError(
+            'Identitas Guru BK tidak ditemukan. Silakan login ulang.');
+      }
+      await settings.save(identity: identity, password: password);
+      if (!mounted) return;
+      setState(() {
+        geofence = settings;
+        locationStatus = 'Radius dan titik sekolah diperbarui';
+      });
+      _mapController.move(
+        ll.LatLng(settings.latitude, settings.longitude),
+        15.5,
+      );
+      await _fetchLocations();
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('Pengaturan geofence berhasil disimpan')),
+      );
+    } catch (error) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text('Gagal menyimpan geofence: $error')),
+      );
+    } finally {
+      latitudeController.dispose();
+      longitudeController.dispose();
+      radiusController.dispose();
+      passwordController.dispose();
+      schoolNameController.dispose();
+    }
+  }
 
   void _zoomIn() {
     final z = _mapController.camera.zoom;
@@ -3326,20 +4430,20 @@ class _MapPageState extends State<MapPage> {
 
   @override
   Widget build(BuildContext context) {
-    final activeStudents =
-        trackedStudents.isNotEmpty ? trackedStudents : fallbackMarkers;
-    final currentStudent =
-        activeStudents[selectedIndex.clamp(0, activeStudents.length - 1)];
+    final activeStudents = trackedStudents;
+    final currentStudent = activeStudents.isEmpty
+        ? null
+        : activeStudents[selectedIndex.clamp(0, activeStudents.length - 1)];
 
-    final studentName = currentStudent['nama'] as String? ?? 'Dina Novita';
-    final studentInfo =
-        '${currentStudent['kelas'] ?? 'XII MIPA 1'} • NIS ${currentStudent['nis'] ?? '0062834'}';
-    final studentStatus =
-        currentStudent['status'] as String? ?? 'Di Luar Area';
-    final studentInitials =
-        currentStudent['initials'] as String? ?? 'DN';
-    final distanceMeters = currentStudent['jarak_meter'] as int? ?? 320;
-    final isOutside = studentStatus == 'Di Luar Area' || distanceMeters > 500;
+    final studentName = currentStudent?['nama'] as String? ?? '';
+    final studentInfo = currentStudent == null
+        ? ''
+        : '${currentStudent['kelas']} • NIS ${currentStudent['nis']}';
+    final studentStatus = currentStudent?['status'] as String? ?? '';
+    final studentInitials = currentStudent?['initials'] as String? ?? '';
+    final distanceMeters = currentStudent?['jarak_meter'] as int? ?? 0;
+    final isOutside =
+        currentStudent != null && distanceMeters > geofence.radiusMeters;
 
     // Build marker list for all students
     final studentMarkers = activeStudents.asMap().entries.map((entry) {
@@ -3348,7 +4452,7 @@ class _MapPageState extends State<MapPage> {
       final lat = (s['latitude'] as num).toDouble();
       final lng = (s['longitude'] as num).toDouble();
       final dist = s['jarak_meter'] as int? ?? 0;
-      final outside = (s['status'] as String? ?? '') == 'Di Luar Area' || dist > 500;
+      final outside = dist > geofence.radiusMeters;
       final initials = s['initials'] as String? ?? '?';
       return Marker(
         point: ll.LatLng(lat, lng),
@@ -3444,9 +4548,11 @@ class _MapPageState extends State<MapPage> {
                   // ── OpenStreetMap tile layer ──────────────────────────────
                   FlutterMap(
                     mapController: _mapController,
-                    options: const MapOptions(
-                      initialCenter:
-                          ll.LatLng(schoolLat, schoolLng),
+                    options: MapOptions(
+                      initialCenter: ll.LatLng(
+                        geofence.latitude,
+                        geofence.longitude,
+                      ),
                       initialZoom: 15.2,
                     ),
                     children: [
@@ -3455,12 +4561,14 @@ class _MapPageState extends State<MapPage> {
                             'https://tile.openstreetmap.org/{z}/{x}/{y}.png',
                         userAgentPackageName: 'com.presloc.schoolapp',
                       ),
-                      // 500 m radius circle around school
                       CircleLayer(
                         circles: [
                           CircleMarker(
-                            point: const ll.LatLng(schoolLat, schoolLng),
-                            radius: 500,
+                            point: ll.LatLng(
+                              geofence.latitude,
+                              geofence.longitude,
+                            ),
+                            radius: geofence.radiusMeters.toDouble(),
                             useRadiusInMeter: true,
                             color: AppColors.maroon.withValues(alpha: 0.10),
                             borderColor: AppColors.maroon,
@@ -3472,7 +4580,10 @@ class _MapPageState extends State<MapPage> {
                       MarkerLayer(
                         markers: [
                           Marker(
-                            point: const ll.LatLng(schoolLat, schoolLng),
+                            point: ll.LatLng(
+                              geofence.latitude,
+                              geofence.longitude,
+                            ),
                             width: 44,
                             height: 44,
                             child: Container(
@@ -3481,8 +4592,8 @@ class _MapPageState extends State<MapPage> {
                                 color: AppColors.maroon,
                                 boxShadow: [
                                   BoxShadow(
-                                    color: AppColors.maroon
-                                        .withValues(alpha: 0.4),
+                                    color:
+                                        AppColors.maroon.withValues(alpha: 0.4),
                                     blurRadius: 8,
                                   ),
                                 ],
@@ -3502,22 +4613,41 @@ class _MapPageState extends State<MapPage> {
                   ),
 
                   // ── Radius chip (top-left) ───────────────────────────────
-                  const Positioned(
+                  Positioned(
                     top: 12,
                     left: 12,
-                    child: Chip(
-                      avatar: Icon(Icons.radar,
-                          size: 17, color: AppColors.maroon),
-                      label: Text(
-                        'Radius Aman: 500m',
-                        style: TextStyle(
-                          fontSize: 11,
-                          fontWeight: FontWeight.w700,
+                    child: Row(
+                      children: [
+                        Chip(
+                          avatar: const Icon(Icons.radar,
+                              size: 17, color: AppColors.maroon),
+                          label: Text(
+                            'Radius Aman: ${geofence.radiusMeters}m',
+                            style: const TextStyle(
+                              fontSize: 11,
+                              fontWeight: FontWeight.w700,
+                            ),
+                          ),
+                          backgroundColor: Colors.white,
+                          side: BorderSide.none,
+                          padding: EdgeInsets.zero,
                         ),
-                      ),
-                      backgroundColor: Colors.white,
-                      side: BorderSide.none,
-                      padding: EdgeInsets.zero,
+                        const SizedBox(width: 4),
+                        Material(
+                          color: Colors.white,
+                          shape: const CircleBorder(),
+                          child: IconButton(
+                            tooltip: 'Atur titik dan radius sekolah',
+                            onPressed: _editGeofence,
+                            icon: const Icon(
+                              Icons.edit_location_alt_outlined,
+                              color: AppColors.maroon,
+                              size: 19,
+                            ),
+                            visualDensity: VisualDensity.compact,
+                          ),
+                        ),
+                      ],
                     ),
                   ),
 
@@ -3572,107 +4702,117 @@ class _MapPageState extends State<MapPage> {
                           ),
                         ],
                       ),
-                      child: Column(
-                        crossAxisAlignment: CrossAxisAlignment.start,
-                        mainAxisSize: MainAxisSize.min,
-                        children: [
-                          Row(
-                            children: [
-                              CircleAvatar(
-                                radius: 19,
-                                backgroundColor: isOutside
-                                    ? AppColors.redSoft
-                                    : AppColors.greenSoft,
-                                child: Text(
-                                  studentInitials,
-                                  style: TextStyle(
-                                    color: isOutside
-                                        ? AppColors.red
-                                        : AppColors.green,
-                                    fontWeight: FontWeight.w800,
-                                  ),
-                                ),
+                      child: currentStudent == null
+                          ? Text(
+                              locationsError ??
+                                  'Belum ada data lokasi siswa yang aktif.',
+                              textAlign: TextAlign.center,
+                              style: const TextStyle(
+                                color: AppColors.textMuted,
+                                fontWeight: FontWeight.w600,
                               ),
-                              const SizedBox(width: 10),
-                              Expanded(
-                                child: Column(
-                                  crossAxisAlignment:
-                                      CrossAxisAlignment.start,
+                            )
+                          : Column(
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              mainAxisSize: MainAxisSize.min,
+                              children: [
+                                Row(
                                   children: [
-                                    Text(
-                                      studentName,
-                                      style: const TextStyle(
-                                        fontWeight: FontWeight.w800,
+                                    CircleAvatar(
+                                      radius: 19,
+                                      backgroundColor: isOutside
+                                          ? AppColors.redSoft
+                                          : AppColors.greenSoft,
+                                      child: Text(
+                                        studentInitials,
+                                        style: TextStyle(
+                                          color: isOutside
+                                              ? AppColors.red
+                                              : AppColors.green,
+                                          fontWeight: FontWeight.w800,
+                                        ),
                                       ),
                                     ),
-                                    Text(
-                                      studentInfo,
-                                      style: const TextStyle(
-                                        color: AppColors.textMuted,
-                                        fontSize: 11,
+                                    const SizedBox(width: 10),
+                                    Expanded(
+                                      child: Column(
+                                        crossAxisAlignment:
+                                            CrossAxisAlignment.start,
+                                        children: [
+                                          Text(
+                                            studentName,
+                                            style: const TextStyle(
+                                              fontWeight: FontWeight.w800,
+                                            ),
+                                          ),
+                                          Text(
+                                            studentInfo,
+                                            style: const TextStyle(
+                                              color: AppColors.textMuted,
+                                              fontSize: 11,
+                                            ),
+                                          ),
+                                        ],
+                                      ),
+                                    ),
+                                    Container(
+                                      padding: const EdgeInsets.symmetric(
+                                          horizontal: 10, vertical: 4),
+                                      decoration: BoxDecoration(
+                                        color: isOutside
+                                            ? AppColors.redSoft
+                                            : AppColors.greenSoft,
+                                        borderRadius: BorderRadius.circular(20),
+                                      ),
+                                      child: Text(
+                                        studentStatus,
+                                        style: TextStyle(
+                                          color: isOutside
+                                              ? AppColors.red
+                                              : AppColors.green,
+                                          fontSize: 10,
+                                          fontWeight: FontWeight.w800,
+                                        ),
                                       ),
                                     ),
                                   ],
                                 ),
-                              ),
-                              Container(
-                                padding: const EdgeInsets.symmetric(
-                                    horizontal: 10, vertical: 4),
-                                decoration: BoxDecoration(
-                                  color: isOutside
-                                      ? AppColors.redSoft
-                                      : AppColors.greenSoft,
-                                  borderRadius: BorderRadius.circular(20),
-                                ),
-                                child: Text(
-                                  studentStatus,
+                                const SizedBox(height: 8),
+                                Text(
+                                  'Jarak ke sekolah: $distanceMeters meter',
                                   style: TextStyle(
+                                    fontWeight: FontWeight.w800,
                                     color: isOutside
                                         ? AppColors.red
                                         : AppColors.green,
-                                    fontSize: 10,
-                                    fontWeight: FontWeight.w800,
                                   ),
                                 ),
-                              ),
-                            ],
-                          ),
-                          const SizedBox(height: 8),
-                          Text(
-                            'Jarak ke sekolah: $distanceMeters meter',
-                            style: TextStyle(
-                              fontWeight: FontWeight.w800,
-                              color: isOutside
-                                  ? AppColors.red
-                                  : AppColors.green,
-                            ),
-                          ),
-                          Text(
-                            locationStatus,
-                            style: const TextStyle(
-                              color: AppColors.textMuted,
-                              fontSize: 11,
-                            ),
-                          ),
-                          if (activeStudents.length > 1) ...[
-                            const SizedBox(height: 6),
-                            GestureDetector(
-                              onTap: () => setState(() {
-                                selectedIndex = (selectedIndex + 1) %
-                                    activeStudents.length;
-                              }),
-                              child: Text(
-                                'Siswa lainnya \u203a (${activeStudents.length} total)',
-                                style: const TextStyle(
-                                  color: AppColors.maroon,
-                                  fontWeight: FontWeight.w700,
-                                  fontSize: 12,
+                                Text(
+                                  locationStatus,
+                                  style: const TextStyle(
+                                    color: AppColors.textMuted,
+                                    fontSize: 11,
+                                  ),
                                 ),
-                              ),
+                                if (activeStudents.length > 1) ...[
+                                  const SizedBox(height: 6),
+                                  GestureDetector(
+                                    onTap: () => setState(() {
+                                      selectedIndex = (selectedIndex + 1) %
+                                          activeStudents.length;
+                                    }),
+                                    child: Text(
+                                      'Siswa lainnya \u203a (${activeStudents.length} total)',
+                                      style: const TextStyle(
+                                        color: AppColors.maroon,
+                                        fontWeight: FontWeight.w700,
+                                        fontSize: 12,
+                                      ),
+                                    ),
+                                  ),
+                                ],
+                              ],
                             ),
-                          ],
-                        ],
-                      ),
                     ),
                   ),
                 ],
@@ -3685,7 +4825,6 @@ class _MapPageState extends State<MapPage> {
     );
   }
 }
-
 
 class _MapControlButton extends StatelessWidget {
   const _MapControlButton({
@@ -3733,7 +4872,6 @@ class _MapControlButton extends StatelessWidget {
   }
 }
 
-
 // ============================================================================
 // 7. PERINGATAN LUAR RADIUS
 // ============================================================================
@@ -3747,41 +4885,60 @@ class WarningPage extends StatefulWidget {
 class _WarningPageState extends State<WarningPage> {
   List<Map<String, dynamic>> warningList = [];
   bool loading = true;
-  StreamSubscription? _locSub;
-
-  final fallbackWarnings = const [
-    ('Siswa keluar area sekolah (320m)', 'Dina Novita • XII MIPA 1', '09:12 WIB', true),
-    ('Siswa tidak terpantau > 5 menit', 'Rizky Perdana • XII IPS 1', '09:30 WIB', false),
-    ('Siswa keluar area sekolah (510m)', 'Faris Maulana • XI MIPA 3', '08:45 WIB', true),
-    ('Sinyal GPS lemah (> 10 menit)', 'Budi Santoso • X-A', '08:15 WIB', false),
-  ];
+  String? errorMessage;
+  bool _isFetching = false;
+  Timer? _warningsRefreshTimer;
+  StreamSubscription? _settingsSub;
 
   @override
   void initState() {
     super.initState();
-    _fetchWarnings();
+    _fetchWarnings(showLoading: true);
+    _warningsRefreshTimer = Timer.periodic(const Duration(seconds: 30), (_) {
+      _fetchWarnings(issueNotifications: false);
+    });
   }
 
-  Future<void> _fetchWarnings() async {
-    final timeStr = TimeOfDay.now().format(context);
+  Future<void> _fetchWarnings({
+    bool issueNotifications = true,
+    bool showLoading = false,
+  }) async {
+    if (_isFetching) return;
+    _isFetching = true;
+    if (mounted && showLoading) {
+      setState(() {
+        loading = true;
+        errorMessage = null;
+      });
+    }
     try {
-      final locs = await supabase.from('locations').select();
-      final users = await supabase.from('users').select().eq('role', 'Siswa');
-      final userMap = <String, Map<String, dynamic>>{};
-      for (final u in (users as List)) {
-        userMap[u['id'] as String] = u as Map<String, dynamic>;
-      }
+      final geofence =
+          await GeofenceSettings.load().timeout(const Duration(seconds: 15));
+      final locs = await fetchGuruData('warnings')
+          .timeout(const Duration(seconds: 15)) as List;
 
+      final nowClock = DateTime.now();
+      final timeStr = '${nowClock.hour.toString().padLeft(2, '0')}:'
+          '${nowClock.minute.toString().padLeft(2, '0')}';
       final List<Map<String, dynamic>> items = [];
       final now = DateTime.now();
 
-      for (final l in (locs as List)) {
+      for (final rawLocation in locs) {
+        final l = Map<String, dynamic>.from(rawLocation as Map);
         final sid = l['student_id'] as String;
-        final u = userMap[sid];
-        final nama = u?['nama'] as String? ?? 'Siswa';
-        final kelas = u?['kelas'] as String? ?? 'Kelas';
-        final dist = (l['jarak_meter'] as num?)?.toInt() ?? 0;
-        final st = l['status'] as String? ?? '';
+        final nama = l['nama'] as String? ?? 'Siswa';
+        final kelas = l['kelas'] as String? ?? 'Kelas';
+        final storedDistance = (l['jarak_meter'] as num?)?.toDouble() ?? 0;
+        final latitude = (l['latitude'] as num?)?.toDouble();
+        final longitude = (l['longitude'] as num?)?.toDouble();
+        final dist = latitude == null || longitude == null
+            ? storedDistance.round()
+            : Geolocator.distanceBetween(
+                latitude,
+                longitude,
+                geofence.latitude,
+                geofence.longitude,
+              ).round();
         final updatedAtStr = l['updated_at'] as String?;
 
         bool isCritical = false;
@@ -3798,7 +4955,7 @@ class _WarningPageState extends State<WarningPage> {
           }
         }
 
-        if (dist > 500 || st == 'Di Luar Area') {
+        if (dist > geofence.radiusMeters) {
           title = 'Siswa keluar area sekolah (${dist}m)';
           isCritical = true;
         }
@@ -3812,13 +4969,15 @@ class _WarningPageState extends State<WarningPage> {
           });
 
           // Trigger push notifikasi lokal ke device
-          showLocalNotification(
-            id: sid.hashCode,
-            title: isCritical
-                ? '⚠️ PERINGATAN: Siswa Keluar Radius!'
-                : '⚠️ PERINGATAN: Siswa Tidak Terpantau',
-            body: '$nama ($kelas) - $title',
-          );
+          if (issueNotifications) {
+            showLocalNotification(
+              id: sid.hashCode,
+              title: isCritical
+                  ? '⚠️ PERINGATAN: Siswa Keluar Radius!'
+                  : '⚠️ PERINGATAN: Siswa Tidak Terpantau',
+              body: '$nama ($kelas) - $title',
+            );
+          }
         }
       }
 
@@ -3826,36 +4985,47 @@ class _WarningPageState extends State<WarningPage> {
       setState(() {
         warningList = items;
         loading = false;
+        errorMessage = null;
       });
 
-      _locSub = supabase
-          .from('locations')
+      _settingsSub ??= supabase
+          .from('school_settings')
           .stream(primaryKey: ['id'])
-          .listen((_) => _fetchWarnings());
-    } catch (_) {
+          .eq('id', 1)
+          .listen(
+            (_) => _fetchWarnings(issueNotifications: false),
+            onError: (Object error, StackTrace stackTrace) {
+              debugPrint('Realtime school_settings peringatan gagal: $error');
+            },
+          );
+    } catch (error) {
       if (!mounted) return;
-      setState(() => loading = false);
+      setState(() {
+        loading = false;
+        errorMessage = 'Gagal memuat peringatan: $error';
+      });
+    } finally {
+      _isFetching = false;
     }
   }
 
   @override
   void dispose() {
-    _locSub?.cancel();
+    _warningsRefreshTimer?.cancel();
+    _settingsSub?.cancel();
     super.dispose();
   }
 
   @override
   Widget build(BuildContext context) {
-    final displayItems = warningList.isNotEmpty
-        ? warningList.map((w) {
-            return (
-              w['title'] as String,
-              w['subtitle'] as String,
-              w['time'] as String,
-              w['isCritical'] as bool,
-            );
-          }).toList()
-        : fallbackWarnings;
+    final displayItems = warningList.map((w) {
+      return (
+        w['title'] as String,
+        w['subtitle'] as String,
+        w['time'] as String,
+        w['isCritical'] as bool,
+      );
+    }).toList();
 
     return SafeArea(
       child: Column(
@@ -3865,122 +5035,160 @@ class _WarningPageState extends State<WarningPage> {
             child: _TopHeader(
               subtitle: 'PRESENSI & BK',
               title: 'Peringatan Radius',
-              initials: 'SR',
+              initials: 'BK',
             ),
           ),
           Expanded(
-            child: ListView.separated(
-              padding: const EdgeInsets.fromLTRB(16, 4, 16, 16),
-              itemCount: displayItems.length,
-              separatorBuilder: (_, __) => const SizedBox(height: 10),
-              itemBuilder: (_, index) {
-                final item = displayItems[index];
-                final isCritical = item.$4;
-                return Container(
-                  padding: const EdgeInsets.all(14),
-                  decoration: BoxDecoration(
-                    color: Colors.white,
-                    borderRadius: BorderRadius.circular(16),
-                    border: Border(
-                      left: BorderSide(
-                        color: isCritical ? AppColors.red : AppColors.amber,
-                        width: 4,
-                      ),
-                    ),
-                  ),
-                  child: Row(
-                    children: [
-                      CircleAvatar(
-                        backgroundColor: isCritical
-                            ? AppColors.redSoft
-                            : AppColors.amberSoft,
-                        child: Icon(
-                          isCritical
-                              ? Icons.warning_amber_rounded
-                              : Icons.location_off_outlined,
-                          color: isCritical ? AppColors.red : AppColors.amber,
-                        ),
-                      ),
-                      const SizedBox(width: 12),
-                      Expanded(
-                        child: Column(
-                          crossAxisAlignment: CrossAxisAlignment.start,
-                          children: [
-                            Text(
-                              item.$1,
-                              style: const TextStyle(
-                                fontWeight: FontWeight.w800,
-                                fontSize: 13,
+            child: loading
+                ? const Center(child: CircularProgressIndicator())
+                : errorMessage != null
+                    ? Center(
+                        child: Padding(
+                          padding: const EdgeInsets.all(24),
+                          child: Column(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              Text(
+                                errorMessage!,
+                                textAlign: TextAlign.center,
                               ),
-                            ),
-                            const SizedBox(height: 2),
-                            Text(
-                              '${item.$2} • ${item.$3}',
-                              style: const TextStyle(
-                                color: AppColors.textMuted,
-                                fontSize: 11,
+                              const SizedBox(height: 12),
+                              OutlinedButton.icon(
+                                onPressed: () => _fetchWarnings(
+                                  issueNotifications: false,
+                                  showLoading: true,
+                                ),
+                                icon: const Icon(Icons.refresh_rounded),
+                                label: const Text('Coba lagi'),
                               ),
-                            ),
-                          ],
-                        ),
-                      ),
-                      FilledButton(
-                        onPressed: () {
-                          showModalBottomSheet<void>(
-                            context: context,
-                            shape: const RoundedRectangleBorder(
-                              borderRadius: BorderRadius.vertical(
-                                top: Radius.circular(20),
-                              ),
-                            ),
-                            builder: (_) => Padding(
-                              padding: const EdgeInsets.all(20),
-                              child: Column(
-                                mainAxisSize: MainAxisSize.min,
-                                crossAxisAlignment: CrossAxisAlignment.start,
-                                children: [
-                                  Text(
-                                    item.$1,
-                                    style: const TextStyle(
-                                      fontWeight: FontWeight.w800,
-                                      fontSize: 16,
-                                    ),
-                                  ),
-                                  const SizedBox(height: 8),
-                                  Text('${item.$2} • ${item.$3}'),
-                                  const SizedBox(height: 12),
-                                  const Text(
-                                    'Status: Memerlukan tindak lanjut Guru BK / wali kelas.',
-                                    style: TextStyle(color: AppColors.textMuted),
-                                  ),
-                                ],
-                              ),
-                            ),
-                          );
-                        },
-                        style: FilledButton.styleFrom(
-                          backgroundColor: isCritical
-                              ? AppColors.maroon
-                              : AppColors.maroonSoft,
-                          foregroundColor:
-                              isCritical ? Colors.white : AppColors.maroon,
-                          padding: const EdgeInsets.symmetric(
-                              horizontal: 10, vertical: 6),
-                          minimumSize: Size.zero,
-                        ),
-                        child: Text(
-                          isCritical ? 'DETAIL' : 'CEK',
-                          style: const TextStyle(
-                            fontSize: 10.5,
-                            fontWeight: FontWeight.w800,
+                            ],
                           ),
                         ),
-                      ),
-                    ],
-                  ),
-                );
-              },
-            ),
+                      )
+                    : displayItems.isEmpty
+                        ? const Center(child: Text('Belum ada peringatan.'))
+                        : ListView.separated(
+                            padding: const EdgeInsets.fromLTRB(16, 4, 16, 16),
+                            itemCount: displayItems.length,
+                            separatorBuilder: (_, __) =>
+                                const SizedBox(height: 10),
+                            itemBuilder: (_, index) {
+                              final item = displayItems[index];
+                              final isCritical = item.$4;
+                              return Container(
+                                padding: const EdgeInsets.all(14),
+                                decoration: BoxDecoration(
+                                  color: Colors.white,
+                                  borderRadius: BorderRadius.circular(16),
+                                  border: Border(
+                                    left: BorderSide(
+                                      color: isCritical
+                                          ? AppColors.red
+                                          : AppColors.amber,
+                                      width: 4,
+                                    ),
+                                  ),
+                                ),
+                                child: Row(
+                                  children: [
+                                    CircleAvatar(
+                                      backgroundColor: isCritical
+                                          ? AppColors.redSoft
+                                          : AppColors.amberSoft,
+                                      child: Icon(
+                                        isCritical
+                                            ? Icons.warning_amber_rounded
+                                            : Icons.location_off_outlined,
+                                        color: isCritical
+                                            ? AppColors.red
+                                            : AppColors.amber,
+                                      ),
+                                    ),
+                                    const SizedBox(width: 12),
+                                    Expanded(
+                                      child: Column(
+                                        crossAxisAlignment:
+                                            CrossAxisAlignment.start,
+                                        children: [
+                                          Text(
+                                            item.$1,
+                                            style: const TextStyle(
+                                              fontWeight: FontWeight.w800,
+                                              fontSize: 13,
+                                            ),
+                                          ),
+                                          const SizedBox(height: 2),
+                                          Text(
+                                            '${item.$2} • ${item.$3}',
+                                            style: const TextStyle(
+                                              color: AppColors.textMuted,
+                                              fontSize: 11,
+                                            ),
+                                          ),
+                                        ],
+                                      ),
+                                    ),
+                                    FilledButton(
+                                      onPressed: () {
+                                        showModalBottomSheet<void>(
+                                          context: context,
+                                          shape: const RoundedRectangleBorder(
+                                            borderRadius: BorderRadius.vertical(
+                                              top: Radius.circular(20),
+                                            ),
+                                          ),
+                                          builder: (_) => Padding(
+                                            padding: const EdgeInsets.all(20),
+                                            child: Column(
+                                              mainAxisSize: MainAxisSize.min,
+                                              crossAxisAlignment:
+                                                  CrossAxisAlignment.start,
+                                              children: [
+                                                Text(
+                                                  item.$1,
+                                                  style: const TextStyle(
+                                                    fontWeight: FontWeight.w800,
+                                                    fontSize: 16,
+                                                  ),
+                                                ),
+                                                const SizedBox(height: 8),
+                                                Text('${item.$2} • ${item.$3}'),
+                                                const SizedBox(height: 12),
+                                                const Text(
+                                                  'Status: Memerlukan tindak lanjut Guru BK / wali kelas.',
+                                                  style: TextStyle(
+                                                      color:
+                                                          AppColors.textMuted),
+                                                ),
+                                              ],
+                                            ),
+                                          ),
+                                        );
+                                      },
+                                      style: FilledButton.styleFrom(
+                                        backgroundColor: isCritical
+                                            ? AppColors.maroon
+                                            : AppColors.maroonSoft,
+                                        foregroundColor: isCritical
+                                            ? Colors.white
+                                            : AppColors.maroon,
+                                        padding: const EdgeInsets.symmetric(
+                                            horizontal: 10, vertical: 6),
+                                        minimumSize: Size.zero,
+                                      ),
+                                      child: Text(
+                                        isCritical ? 'DETAIL' : 'CEK',
+                                        style: const TextStyle(
+                                          fontSize: 10.5,
+                                          fontWeight: FontWeight.w800,
+                                        ),
+                                      ),
+                                    ),
+                                  ],
+                                ),
+                              );
+                            },
+                          ),
           ),
         ],
       ),
@@ -4015,7 +5223,8 @@ class _TopHeader extends StatelessWidget {
             color: AppColors.maroon,
             borderRadius: BorderRadius.circular(11),
           ),
-          child: const Icon(Icons.shield_rounded, color: Colors.white, size: 22),
+          child:
+              const Icon(Icons.shield_rounded, color: Colors.white, size: 22),
         ),
         const SizedBox(width: 10),
         Expanded(
@@ -4056,17 +5265,35 @@ class _TopHeader extends StatelessWidget {
             icon: const Icon(Icons.logout_rounded),
           )
         else
-          CircleAvatar(
-            radius: 17,
-            backgroundColor: AppColors.maroon,
-            child: Text(
-              initials,
-              style: const TextStyle(
-                color: Colors.white,
-                fontWeight: FontWeight.w800,
-                fontSize: 12,
-              ),
-            ),
+          ValueListenableBuilder<ProfileDetails>(
+            valueListenable: PreslocSession.profile,
+            builder: (context, profile, _) {
+              final nameInitials = profile.name
+                  .trim()
+                  .split(RegExp(r'\s+'))
+                  .where((part) => part.isNotEmpty)
+                  .take(2)
+                  .map((part) => part[0])
+                  .join()
+                  .toUpperCase();
+              return CircleAvatar(
+                radius: 17,
+                backgroundColor: AppColors.maroon,
+                backgroundImage: profile.image.isEmpty
+                    ? null
+                    : MemoryImage(base64Decode(profile.image)),
+                child: profile.image.isEmpty
+                    ? Text(
+                        nameInitials.isEmpty ? initials : nameInitials,
+                        style: const TextStyle(
+                          color: Colors.white,
+                          fontWeight: FontWeight.w800,
+                          fontSize: 12,
+                        ),
+                      )
+                    : null,
+              );
+            },
           ),
       ],
     );
@@ -4119,16 +5346,7 @@ class _ProfilePageState extends State<ProfilePage> {
   String name = '';
   String subtitle = '';
   String identity = '';
-  String userId = '';
-  int avatarIndex = 0;
-
-  final List<Color> avatarColors = [
-    AppColors.maroon,
-    const Color(0xFF1B5E20),
-    const Color(0xFF0D47A1),
-    const Color(0xFFE65100),
-    const Color(0xFF4A148C),
-  ];
+  String profileImage = '';
 
   @override
   void initState() {
@@ -4138,18 +5356,145 @@ class _ProfilePageState extends State<ProfilePage> {
 
   Future<void> _loadProfileData() async {
     final prefs = await SharedPreferences.getInstance();
+    final savedName = prefs.getString('presloc_nama') ?? '';
+    final savedIdentity = prefs.getString('presloc_identity') ?? '';
+    final savedClass = prefs.getString('presloc_kelas') ?? '';
+    var savedImage = prefs.getString('presloc_profile_image') ?? '';
+    if (savedImage.isNotEmpty) {
+      try {
+        base64Decode(savedImage);
+      } on FormatException {
+        savedImage = '';
+      }
+    }
+    PreslocSession.updateProfile(name: savedName, image: savedImage);
+    if (!mounted) return;
     setState(() {
-      name = prefs.getString('presloc_nama') ??
-          (widget.role == 'Guru BK' ? 'Ibu Dra. Siti Rahayu' : 'Ahmad Fauzan');
-      identity = prefs.getString('presloc_identity') ??
-          (widget.role == 'Guru BK' ? 'guru@presloc' : '0064629105');
-      userId = prefs.getString('presloc_user_id') ?? '';
-      final kelas = prefs.getString('presloc_kelas') ?? 'XII MIPA 2';
+      name = savedName;
+      identity = savedIdentity;
       subtitle = widget.role == 'Guru BK'
-          ? 'Koordinator Bimbingan Konseling'
-          : '$kelas • NIS $identity';
-      avatarIndex = prefs.getInt('presloc_avatar_idx') ?? 0;
+          ? 'Guru Bimbingan Konseling'
+          : [
+              if (savedClass.isNotEmpty) savedClass,
+              if (savedIdentity.isNotEmpty) 'NIS $savedIdentity',
+            ].join(' • ');
+      profileImage = savedImage;
     });
+  }
+
+  Future<void> _showChangeNameDialog() async {
+    final nameController = TextEditingController(text: name);
+    final passwordController = TextEditingController();
+    String? errorText;
+    bool saving = false;
+
+    final updatedName = await showDialog<String>(
+      context: context,
+      builder: (dialogContext) => StatefulBuilder(
+        builder: (context, setDialogState) => AlertDialog(
+          title: const Text('Ubah Nama Profil'),
+          content: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              TextField(
+                controller: nameController,
+                maxLength: 100,
+                decoration: const InputDecoration(labelText: 'Nama Guru BK'),
+              ),
+              const SizedBox(height: 8),
+              TextField(
+                controller: passwordController,
+                obscureText: true,
+                decoration:
+                    const InputDecoration(labelText: 'Kata sandi saat ini'),
+              ),
+              if (errorText != null) ...[
+                const SizedBox(height: 10),
+                Text(
+                  errorText!,
+                  style: const TextStyle(color: AppColors.red, fontSize: 12),
+                ),
+              ],
+            ],
+          ),
+          actions: [
+            TextButton(
+              onPressed: saving ? null : () => Navigator.pop(dialogContext),
+              child: const Text('Batal'),
+            ),
+            FilledButton(
+              onPressed: saving
+                  ? null
+                  : () async {
+                      final newName = nameController.text.trim();
+                      final password = passwordController.text;
+                      if (newName.isEmpty || password.isEmpty) {
+                        setDialogState(() {
+                          errorText = 'Nama dan kata sandi wajib diisi.';
+                        });
+                        return;
+                      }
+                      setDialogState(() => saving = true);
+                      try {
+                        final result = await supabase.rpc(
+                          'update_guru_display_name',
+                          params: {
+                            'p_identity': identity,
+                            'p_current_password': password,
+                            'p_new_name': newName,
+                          },
+                        ).timeout(supabaseRequestTimeout);
+                        if (result is! Map ||
+                            result['nama'] is! String ||
+                            (result['nama'] as String).trim().isEmpty) {
+                          throw const FormatException(
+                            'Respons perubahan nama tidak valid.',
+                          );
+                        }
+                        if (dialogContext.mounted) {
+                          Navigator.pop(
+                            dialogContext,
+                            (result['nama'] as String).trim(),
+                          );
+                        }
+                      } catch (error) {
+                        setDialogState(() {
+                          saving = false;
+                          errorText = 'Gagal memperbarui nama: $error';
+                        });
+                      }
+                    },
+              child: saving
+                  ? const SizedBox(
+                      width: 18,
+                      height: 18,
+                      child: CircularProgressIndicator(
+                        strokeWidth: 2,
+                        color: Colors.white,
+                      ),
+                    )
+                  : const Text('Simpan'),
+            ),
+          ],
+        ),
+      ),
+    );
+
+    nameController.dispose();
+    passwordController.dispose();
+    if (updatedName == null || !mounted) return;
+
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setString('presloc_nama', updatedName);
+    PreslocSession.updateProfile(name: updatedName);
+    if (!mounted) return;
+    setState(() => name = updatedName);
+    ScaffoldMessenger.of(context).showSnackBar(
+      const SnackBar(
+        backgroundColor: AppColors.green,
+        content: Text('Nama profil berhasil diperbarui.'),
+      ),
+    );
   }
 
   void _showChangePasswordDialog() {
@@ -4239,20 +5584,28 @@ class _ProfilePageState extends State<ProfilePage> {
                           return;
                         }
                         if (np.length < 6) {
-                          setDlgState(() =>
-                              err = 'Kata sandi baru minimal 6 karakter');
+                          setDlgState(
+                              () => err = 'Kata sandi baru minimal 6 karakter');
                           return;
                         }
                         if (np != cp) {
-                          setDlgState(() => err = 'Konfirmasi sandi tidak cocok');
+                          setDlgState(
+                              () => err = 'Konfirmasi sandi tidak cocok');
                           return;
                         }
                         setDlgState(() => saving = true);
                         try {
-                          if (userId.isNotEmpty) {
-                            await supabase
-                                .from('users')
-                                .update({'password': np}).eq('id', userId);
+                          await supabase.rpc(
+                            'update_user_profile',
+                            params: {
+                              'p_identity': identity,
+                              'p_current_password': op,
+                              'p_new_password': np,
+                              'p_profile_image': null,
+                            },
+                          ).timeout(supabaseRequestTimeout);
+                          if (op == PreslocSession.password) {
+                            PreslocSession.updatePassword(np);
                           }
                           if (!context.mounted) return;
                           Navigator.of(context).pop();
@@ -4285,62 +5638,135 @@ class _ProfilePageState extends State<ProfilePage> {
     );
   }
 
-  void _showAvatarPicker() {
-    showModalBottomSheet(
+  Future<void> _showAvatarPicker() async {
+    try {
+      final image = await ImagePicker().pickImage(
+        source: ImageSource.gallery,
+        maxWidth: 512,
+        maxHeight: 512,
+        imageQuality: 75,
+      );
+      if (image == null) return;
+      final bytes = await image.readAsBytes();
+      if (bytes.length > 512 * 1024) {
+        throw StateError(
+            'Ukuran foto terlalu besar. Pilih foto yang lebih kecil.');
+      }
+      await _saveProfileImage(base64Encode(bytes));
+    } catch (error) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text('Gagal memilih foto profil: $error')),
+      );
+    }
+  }
+
+  Future<void> _saveProfileImage(String encodedImage) async {
+    final passwordController = TextEditingController();
+    String? errorText;
+    bool saving = false;
+    final saved = await showDialog<bool>(
       context: context,
-      shape: const RoundedRectangleBorder(
-        borderRadius: BorderRadius.vertical(top: Radius.circular(20)),
-      ),
-      builder: (ctx) => Padding(
-        padding: const EdgeInsets.all(20),
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            const Text(
-              'Pilih Warna Tema Profil',
-              style: TextStyle(fontSize: 16, fontWeight: FontWeight.w800),
+      builder: (dialogContext) => StatefulBuilder(
+        builder: (context, setDialogState) => AlertDialog(
+          title: const Text('Verifikasi perubahan foto'),
+          content: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              const Text('Masukkan kata sandi akun untuk menyimpan foto.'),
+              const SizedBox(height: 12),
+              TextField(
+                controller: passwordController,
+                obscureText: true,
+                decoration: const InputDecoration(
+                  labelText: 'Kata sandi saat ini',
+                ),
+              ),
+              if (errorText != null) ...[
+                const SizedBox(height: 10),
+                Text(
+                  errorText!,
+                  style: const TextStyle(color: AppColors.red, fontSize: 12),
+                ),
+              ],
+            ],
+          ),
+          actions: [
+            TextButton(
+              onPressed: saving ? null : () => Navigator.pop(dialogContext),
+              child: const Text('Batal'),
             ),
-            const SizedBox(height: 16),
-            Row(
-              mainAxisAlignment: MainAxisAlignment.spaceAround,
-              children: List.generate(avatarColors.length, (i) {
-                return GestureDetector(
-                  onTap: () async {
-                    setState(() => avatarIndex = i);
-                    final prefs = await SharedPreferences.getInstance();
-                    await prefs.setInt('presloc_avatar_idx', i);
-                    if (ctx.mounted) Navigator.of(ctx).pop();
-                  },
-                  child: Container(
-                    width: 48,
-                    height: 48,
-                    decoration: BoxDecoration(
-                      color: avatarColors[i],
-                      shape: BoxShape.circle,
-                      border: Border.all(
-                        color: avatarIndex == i ? Colors.black : Colors.transparent,
-                        width: 3,
+            FilledButton(
+              onPressed: saving
+                  ? null
+                  : () async {
+                      if (passwordController.text.isEmpty) {
+                        setDialogState(() {
+                          errorText = 'Kata sandi wajib diisi.';
+                        });
+                        return;
+                      }
+                      setDialogState(() => saving = true);
+                      try {
+                        await supabase.rpc(
+                          'update_user_profile',
+                          params: {
+                            'p_identity': identity,
+                            'p_current_password': passwordController.text,
+                            'p_new_password': null,
+                            'p_profile_image': encodedImage,
+                          },
+                        ).timeout(supabaseRequestTimeout);
+                        if (dialogContext.mounted) {
+                          Navigator.pop(dialogContext, true);
+                        }
+                      } catch (error) {
+                        setDialogState(() {
+                          saving = false;
+                          errorText = 'Gagal menyimpan foto: $error';
+                        });
+                      }
+                    },
+              child: saving
+                  ? const SizedBox(
+                      width: 18,
+                      height: 18,
+                      child: CircularProgressIndicator(
+                        strokeWidth: 2,
+                        color: Colors.white,
                       ),
-                    ),
-                    child: avatarIndex == i
-                        ? const Icon(Icons.check, color: Colors.white, size: 24)
-                        : null,
-                  ),
-                );
-              }),
+                    )
+                  : const Text('Simpan'),
             ),
-            const SizedBox(height: 20),
           ],
         ),
+      ),
+    );
+    passwordController.dispose();
+    if (saved != true || !mounted) return;
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setString('presloc_profile_image', encodedImage);
+    PreslocSession.updateProfile(image: encodedImage);
+    if (!mounted) return;
+    setState(() => profileImage = encodedImage);
+    ScaffoldMessenger.of(context).showSnackBar(
+      const SnackBar(
+        backgroundColor: AppColors.green,
+        content: Text('Foto profil berhasil diperbarui.'),
       ),
     );
   }
 
   @override
   Widget build(BuildContext context) {
-    final initials = name.trim().split(' ').map((p) => p.isNotEmpty ? p[0] : '').take(2).join();
-    final avatarColor = avatarColors[avatarIndex % avatarColors.length];
+    final initials = name
+        .trim()
+        .split(' ')
+        .map((p) => p.isNotEmpty ? p[0] : '')
+        .take(2)
+        .join()
+        .toUpperCase();
+    final displayName = name.isEmpty ? 'Nama belum tersedia' : name;
 
     return SafeArea(
       child: Padding(
@@ -4374,15 +5800,20 @@ class _ProfilePageState extends State<ProfilePage> {
                     children: [
                       CircleAvatar(
                         radius: 36,
-                        backgroundColor: avatarColor,
-                        child: Text(
-                          initials.isEmpty ? 'P' : initials,
-                          style: const TextStyle(
-                            color: Colors.white,
-                            fontWeight: FontWeight.w800,
-                            fontSize: 22,
-                          ),
-                        ),
+                        backgroundColor: AppColors.maroon,
+                        backgroundImage: profileImage.isEmpty
+                            ? null
+                            : MemoryImage(base64Decode(profileImage)),
+                        child: profileImage.isEmpty
+                            ? Text(
+                                initials.isEmpty ? 'P' : initials,
+                                style: const TextStyle(
+                                  color: Colors.white,
+                                  fontWeight: FontWeight.w800,
+                                  fontSize: 22,
+                                ),
+                              )
+                            : null,
                       ),
                       Positioned(
                         right: 0,
@@ -4395,7 +5826,8 @@ class _ProfilePageState extends State<ProfilePage> {
                               color: AppColors.maroon,
                               shape: BoxShape.circle,
                             ),
-                            child: const Icon(Icons.edit, size: 14, color: Colors.white),
+                            child: const Icon(Icons.edit,
+                                size: 14, color: Colors.white),
                           ),
                         ),
                       ),
@@ -4403,7 +5835,7 @@ class _ProfilePageState extends State<ProfilePage> {
                   ),
                   const SizedBox(height: 12),
                   Text(
-                    name,
+                    displayName,
                     style: const TextStyle(
                       fontWeight: FontWeight.w800,
                       fontSize: 17,
@@ -4412,19 +5844,61 @@ class _ProfilePageState extends State<ProfilePage> {
                   const SizedBox(height: 2),
                   Text(
                     subtitle,
-                    style: const TextStyle(color: AppColors.textMuted, fontSize: 12),
+                    style: const TextStyle(
+                        color: AppColors.textMuted, fontSize: 12),
                   ),
                   const SizedBox(height: 18),
                   const Divider(height: 1),
                   const SizedBox(height: 12),
-                  ListTile(
-                    dense: true,
-                    contentPadding: EdgeInsets.zero,
-                    leading: const Icon(Icons.lock_reset_rounded, color: AppColors.maroon),
-                    title: const Text('Ganti Kata Sandi', style: TextStyle(fontWeight: FontWeight.w700)),
-                    subtitle: const Text('Perbarui keamanan kata sandi akun Anda'),
-                    trailing: const Icon(Icons.chevron_right_rounded),
-                    onTap: _showChangePasswordDialog,
+                  if (widget.role == 'Guru BK')
+                    Material(
+                      color: Colors.transparent,
+                      child: ListTile(
+                        dense: true,
+                        contentPadding: EdgeInsets.zero,
+                        leading: const Icon(Icons.badge_outlined,
+                            color: AppColors.maroon),
+                        title: const Text(
+                          'Ubah Nama',
+                          style: TextStyle(fontWeight: FontWeight.w700),
+                        ),
+                        subtitle: const Text('Perbarui nama yang ditampilkan'),
+                        trailing: const Icon(Icons.chevron_right_rounded),
+                        onTap: _showChangeNameDialog,
+                      ),
+                    ),
+                  Material(
+                    color: Colors.transparent,
+                    child: ListTile(
+                      dense: true,
+                      contentPadding: EdgeInsets.zero,
+                      leading: const Icon(Icons.add_a_photo_outlined,
+                          color: AppColors.maroon),
+                      title: const Text(
+                        'Ganti Foto Profil',
+                        style: TextStyle(fontWeight: FontWeight.w700),
+                      ),
+                      subtitle: const Text('Pilih foto dari perangkat'),
+                      trailing: const Icon(Icons.chevron_right_rounded),
+                      onTap: _showAvatarPicker,
+                    ),
+                  ),
+                  Material(
+                    color: Colors.transparent,
+                    child: ListTile(
+                      dense: true,
+                      contentPadding: EdgeInsets.zero,
+                      leading: const Icon(Icons.lock_reset_rounded,
+                          color: AppColors.maroon),
+                      title: const Text(
+                        'Ganti Kata Sandi',
+                        style: TextStyle(fontWeight: FontWeight.w700),
+                      ),
+                      subtitle:
+                          const Text('Perbarui keamanan kata sandi akun Anda'),
+                      trailing: const Icon(Icons.chevron_right_rounded),
+                      onTap: _showChangePasswordDialog,
+                    ),
                   ),
                 ],
               ),
@@ -4465,6 +5939,7 @@ class ManageStudentsPage extends StatefulWidget {
 class _ManageStudentsPageState extends State<ManageStudentsPage> {
   List<Map<String, dynamic>> students = [];
   bool loading = true;
+  String? errorMessage;
   String query = '';
   final TextEditingController searchCtrl = TextEditingController();
 
@@ -4483,27 +5958,26 @@ class _ManageStudentsPageState extends State<ManageStudentsPage> {
   Future<void> _fetchStudents() async {
     setState(() => loading = true);
     try {
-      final res = await supabase
-          .from('users')
-          .select()
-          .eq('role', 'Siswa')
-          .order('nama', ascending: true);
+      final res = await fetchGuruData('students');
       if (!mounted) return;
       setState(() {
         students = List<Map<String, dynamic>>.from(res as List);
         loading = false;
+        errorMessage = null;
       });
-    } catch (_) {
+    } catch (error) {
       if (!mounted) return;
-      setState(() => loading = false);
+      setState(() {
+        loading = false;
+        errorMessage = 'Data siswa gagal dimuat: $error';
+      });
     }
   }
 
   void _showAddEditDialog([Map<String, dynamic>? student]) {
     final isEdit = student != null;
     final nameCtrl = TextEditingController(text: student?['nama'] ?? '');
-    final nisCtrl =
-        TextEditingController(text: student?['nis_or_email'] ?? '');
+    final nisCtrl = TextEditingController(text: student?['nis_or_email'] ?? '');
     final classCtrl = TextEditingController(text: student?['kelas'] ?? '');
     String? err;
     bool saving = false;
@@ -4617,19 +6091,20 @@ class _ManageStudentsPageState extends State<ManageStudentsPage> {
                         setDlgState(() => saving = true);
                         try {
                           if (isEdit) {
-                            await supabase.from('users').update({
-                              'nama': nama,
-                              'nis_or_email': nis,
-                              'kelas': kelas.isEmpty ? 'Umum' : kelas,
-                            }).eq('id', student['id']);
+                            await runGuruAction(
+                              'student_update',
+                              studentId: student['id'] as String,
+                              nama: nama,
+                              nis: nis,
+                              kelas: kelas.isEmpty ? 'Umum' : kelas,
+                            );
                           } else {
-                            await supabase.from('users').insert({
-                              'nama': nama,
-                              'nis_or_email': nis,
-                              'kelas': kelas.isEmpty ? 'Umum' : kelas,
-                              'role': 'Siswa',
-                              'password': '123456',
-                            });
+                            await runGuruAction(
+                              'student_create',
+                              nama: nama,
+                              nis: nis,
+                              kelas: kelas.isEmpty ? 'Umum' : kelas,
+                            );
                           }
                           if (!context.mounted) return;
                           Navigator.of(context).pop();
@@ -4684,7 +6159,10 @@ class _ManageStudentsPageState extends State<ManageStudentsPage> {
             onPressed: () async {
               Navigator.of(ctx).pop();
               try {
-                await supabase.from('users').delete().eq('id', student['id']);
+                await runGuruAction(
+                  'student_delete',
+                  studentId: student['id'] as String,
+                );
                 _fetchStudents();
                 if (!mounted) return;
                 ScaffoldMessenger.of(context).showSnackBar(
@@ -4724,7 +6202,7 @@ class _ManageStudentsPageState extends State<ManageStudentsPage> {
       }
 
       final excel = xl.Excel.decodeBytes(fileBytes);
-      int imported = 0;
+      final importedRows = <Map<String, String>>[];
 
       for (final table in excel.tables.keys) {
         final rows = excel.tables[table]?.rows ?? [];
@@ -4735,25 +6213,29 @@ class _ManageStudentsPageState extends State<ManageStudentsPage> {
           final row = rows[i];
           if (row.isEmpty) continue;
 
-          final nama = row.isNotEmpty ? row[0]?.value?.toString().trim() ?? '' : '';
-          final nis = row.length > 1 ? row[1]?.value?.toString().trim() ?? '' : '';
-          final kelas = row.length > 2 ? row[2]?.value?.toString().trim() ?? 'Umum' : 'Umum';
+          final nama =
+              row.isNotEmpty ? row[0]?.value?.toString().trim() ?? '' : '';
+          final nis =
+              row.length > 1 ? row[1]?.value?.toString().trim() ?? '' : '';
+          final kelas = row.length > 2
+              ? row[2]?.value?.toString().trim() ?? 'Umum'
+              : 'Umum';
 
           if (nama.isNotEmpty && nis.isNotEmpty) {
-            try {
-              await supabase.from('users').upsert({
-                'nama': nama,
-                'nis_or_email': nis,
-                'kelas': kelas,
-                'role': 'Siswa',
-                'password': '123456',
-              }, onConflict: 'nis_or_email');
-              imported++;
-            } catch (_) {}
+            importedRows.add({
+              'nama': nama,
+              'nis': nis,
+              'kelas': kelas,
+            });
           }
         }
       }
 
+      final importResult = await runGuruAction(
+        'student_import',
+        rows: importedRows,
+      ) as Map;
+      final imported = (importResult['imported'] as num?)?.toInt() ?? 0;
       if (!mounted) return;
       _fetchStudents();
       showDialog(
@@ -4836,8 +6318,8 @@ class _ManageStudentsPageState extends State<ManageStudentsPage> {
                 const SizedBox(width: 6),
                 IconButton.filled(
                   tooltip: 'Tambah Siswa Manual',
-                  style: IconButton.styleFrom(
-                      backgroundColor: AppColors.maroon),
+                  style:
+                      IconButton.styleFrom(backgroundColor: AppColors.maroon),
                   icon: const Icon(Icons.add, color: Colors.white),
                   onPressed: () => _showAddEditDialog(),
                 ),
@@ -4927,101 +6409,111 @@ class _ManageStudentsPageState extends State<ManageStudentsPage> {
             Expanded(
               child: loading
                   ? const Center(child: CircularProgressIndicator())
-                  : filtered.isEmpty
+                  : errorMessage != null
                       ? Center(
-                          child: Column(
-                            mainAxisAlignment: MainAxisAlignment.center,
-                            children: [
-                              const Icon(Icons.group_off_outlined,
-                                  size: 48, color: AppColors.textMuted),
-                              const SizedBox(height: 10),
-                              Text(
-                                query.isEmpty
-                                    ? 'Belum ada data siswa di database'
-                                    : 'Siswa tidak ditemukan',
-                                style: const TextStyle(
-                                    color: AppColors.textMuted),
-                              ),
-                            ],
+                          child: Padding(
+                            padding: const EdgeInsets.all(24),
+                            child: Text(
+                              errorMessage!,
+                              textAlign: TextAlign.center,
+                            ),
                           ),
                         )
-                      : ListView.separated(
-                          itemCount: filtered.length,
-                          separatorBuilder: (_, __) =>
-                              const SizedBox(height: 8),
-                          itemBuilder: (context, i) {
-                            final s = filtered[i];
-                            final nama = s['nama'] as String? ?? 'Siswa';
-                            final nis = s['nis_or_email'] as String? ?? '-';
-                            final kelas = s['kelas'] as String? ?? '-';
-                            final initials = nama
-                                .trim()
-                                .split(' ')
-                                .map((p) => p.isNotEmpty ? p[0] : '')
-                                .take(2)
-                                .join();
-
-                            return Container(
-                              padding: const EdgeInsets.all(12),
-                              decoration: BoxDecoration(
-                                color: Colors.white,
-                                borderRadius: BorderRadius.circular(14),
-                                border: Border.all(color: AppColors.border),
-                              ),
-                              child: Row(
+                      : filtered.isEmpty
+                          ? Center(
+                              child: Column(
+                                mainAxisAlignment: MainAxisAlignment.center,
                                 children: [
-                                  CircleAvatar(
-                                    radius: 20,
-                                    backgroundColor: AppColors.maroonSoft,
-                                    child: Text(
-                                      initials.isEmpty ? 'S' : initials,
-                                      style: const TextStyle(
-                                        color: AppColors.maroon,
-                                        fontWeight: FontWeight.w800,
-                                        fontSize: 13,
-                                      ),
-                                    ),
-                                  ),
-                                  const SizedBox(width: 12),
-                                  Expanded(
-                                    child: Column(
-                                      crossAxisAlignment:
-                                          CrossAxisAlignment.start,
-                                      children: [
-                                        Text(
-                                          nama,
-                                          style: const TextStyle(
-                                            fontWeight: FontWeight.w800,
-                                            fontSize: 14,
-                                          ),
-                                        ),
-                                        Text(
-                                          '$kelas • NIS $nis',
-                                          style: const TextStyle(
-                                            color: AppColors.textMuted,
-                                            fontSize: 11.5,
-                                          ),
-                                        ),
-                                      ],
-                                    ),
-                                  ),
-                                  IconButton(
-                                    icon: const Icon(Icons.edit_outlined,
-                                        size: 19, color: AppColors.maroon),
-                                    tooltip: 'Edit Siswa',
-                                    onPressed: () => _showAddEditDialog(s),
-                                  ),
-                                  IconButton(
-                                    icon: const Icon(Icons.delete_outline,
-                                        size: 19, color: AppColors.red),
-                                    tooltip: 'Hapus Siswa',
-                                    onPressed: () => _deleteStudent(s),
+                                  const Icon(Icons.group_off_outlined,
+                                      size: 48, color: AppColors.textMuted),
+                                  const SizedBox(height: 10),
+                                  Text(
+                                    query.isEmpty
+                                        ? 'Belum ada data siswa di database'
+                                        : 'Siswa tidak ditemukan',
+                                    style: const TextStyle(
+                                        color: AppColors.textMuted),
                                   ),
                                 ],
                               ),
-                            );
-                          },
-                        ),
+                            )
+                          : ListView.separated(
+                              itemCount: filtered.length,
+                              separatorBuilder: (_, __) =>
+                                  const SizedBox(height: 8),
+                              itemBuilder: (context, i) {
+                                final s = filtered[i];
+                                final nama = s['nama'] as String? ?? 'Siswa';
+                                final nis = s['nis_or_email'] as String? ?? '-';
+                                final kelas = s['kelas'] as String? ?? '-';
+                                final initials = nama
+                                    .trim()
+                                    .split(' ')
+                                    .map((p) => p.isNotEmpty ? p[0] : '')
+                                    .take(2)
+                                    .join();
+
+                                return Container(
+                                  padding: const EdgeInsets.all(12),
+                                  decoration: BoxDecoration(
+                                    color: Colors.white,
+                                    borderRadius: BorderRadius.circular(14),
+                                    border: Border.all(color: AppColors.border),
+                                  ),
+                                  child: Row(
+                                    children: [
+                                      CircleAvatar(
+                                        radius: 20,
+                                        backgroundColor: AppColors.maroonSoft,
+                                        child: Text(
+                                          initials.isEmpty ? 'S' : initials,
+                                          style: const TextStyle(
+                                            color: AppColors.maroon,
+                                            fontWeight: FontWeight.w800,
+                                            fontSize: 13,
+                                          ),
+                                        ),
+                                      ),
+                                      const SizedBox(width: 12),
+                                      Expanded(
+                                        child: Column(
+                                          crossAxisAlignment:
+                                              CrossAxisAlignment.start,
+                                          children: [
+                                            Text(
+                                              nama,
+                                              style: const TextStyle(
+                                                fontWeight: FontWeight.w800,
+                                                fontSize: 14,
+                                              ),
+                                            ),
+                                            Text(
+                                              '$kelas • NIS $nis',
+                                              style: const TextStyle(
+                                                color: AppColors.textMuted,
+                                                fontSize: 11.5,
+                                              ),
+                                            ),
+                                          ],
+                                        ),
+                                      ),
+                                      IconButton(
+                                        icon: const Icon(Icons.edit_outlined,
+                                            size: 19, color: AppColors.maroon),
+                                        tooltip: 'Edit Siswa',
+                                        onPressed: () => _showAddEditDialog(s),
+                                      ),
+                                      IconButton(
+                                        icon: const Icon(Icons.delete_outline,
+                                            size: 19, color: AppColors.red),
+                                        tooltip: 'Hapus Siswa',
+                                        onPressed: () => _deleteStudent(s),
+                                      ),
+                                    ],
+                                  ),
+                                );
+                              },
+                            ),
             ),
           ],
         ),
@@ -5029,4 +6521,3 @@ class _ManageStudentsPageState extends State<ManageStudentsPage> {
     );
   }
 }
-

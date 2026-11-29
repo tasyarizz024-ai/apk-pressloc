@@ -47,6 +47,8 @@
 	<true/>
 	<key>NSCameraUsageDescription</key>
 	<string>PRESLOC membutuhkan kamera untuk memindai QR presensi siswa.</string>
+	<key>NSPhotoLibraryUsageDescription</key>
+	<string>PRESLOC membutuhkan akses foto untuk mengubah foto profil akun.</string>
 	<key>NSLocationWhenInUseUsageDescription</key>
 	<string>PRESLOC membutuhkan lokasi untuk memantau radius kehadiran sekolah.</string>
 </dict>

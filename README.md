@@ -23,6 +23,12 @@ Ilustrasi dan logo pada halaman login menggunakan aset dari folder `design-ui`. 
 
 **Konfigurasi Supabase wajib dilakukan sebelum menjalankan aplikasi.** Pastikan tabel `users`, `attendance`, `locations`, dan `school_settings` beserta RPC login, pengaturan sekolah, profil, dan akses presensi telah disiapkan sesuai skema yang digunakan aplikasi. RPC akses data harus memverifikasi kredensial dan hanya mengembalikan data yang diperlukan. Jangan memberi `GRANT SELECT` publik pada tabel `users`, `attendance`, atau `locations`. Jangan menaruh service-role key di aplikasi. Pengaturan `school_settings` menggunakan Realtime; data lain diperbarui berkala. Kata sandi sesi hanya tersimpan di memori aplikasi, sehingga pengguna harus login lagi setelah aplikasi ditutup.
 
+### Menyiapkan backend untuk hasil clone
+
+Repo ini menggunakan project Supabase yang dikonfigurasi di `lib/main.dart` melalui URL dan publishable key. Key tersebut memang digunakan oleh aplikasi klien; jangan menggantinya dengan service-role key. Jika memakai project Supabase yang sama, pastikan akun dan skema backend project itu masih tersedia.
+
+File [`supabase/presloc_access_rpcs.sql`](./supabase/presloc_access_rpcs.sql) berisi RPC tambahan untuk data/aksi Guru BK, data/lokasi siswa, dan perubahan nama Guru BK. Jalankan di Supabase SQL Editor hanya jika RPC tersebut belum diterapkan. File ini **bukan migrasi database lengkap**: ia mengasumsikan tabel dan kolom yang digunakan aplikasi sudah ada, serta tidak membuat semua RPC dasar seperti login, pembaruan profil, dan pengaturan sekolah. Untuk project Supabase baru, siapkan skema dan seluruh RPC sesuai kontrak aplikasi terlebih dahulu. Jangan gunakan konfigurasi autentikasi saat ini untuk data siswa produksi tanpa penguatan keamanan.
+
 ---
 
 ## 🔄 Perancangan Alur Sistem (System Flow)

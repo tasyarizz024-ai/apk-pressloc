@@ -28,5 +28,7 @@
 	<string>MainMenu</string>
 	<key>NSPrincipalClass</key>
 	<string>NSApplication</string>
+	<key>NSPhotoLibraryUsageDescription</key>
+	<string>PRESLOC membutuhkan akses foto untuk mengubah foto profil akun.</string>
 </dict>
 </plist>
