@@ -6,7 +6,7 @@
 ---
 
 ## 📌 Ringkasan Proyek
-Aplikasi **PRESLOC** dikembangkan untuk membantu pihak sekolah, khususnya **Guru Bimbingan Konseling (BK)**, dalam memantau kehadiran dan keberadaan siswa secara real-time selama jam sekolah. Tujuannya adalah mencegah siswa membolos, memantau keselamatan siswa, dan memastikan siswa tetap berada di dalam radius area sekolah yang telah ditentukan.
+Aplikasi **PRESLOC** dikembangkan untuk membantu pihak sekolah, khususnya **Guru Bimbingan Konseling (BK)**, memantau kehadiran dan lokasi siswa selama jam sekolah. Data pemantauan disegarkan secara berkala melalui Supabase; frekuensi pembaruan bergantung pada koneksi jaringan dan aplikasi yang tetap berjalan.
 
 Aktivasi pelacakan lokasi **hanya bisa dilakukan oleh Guru BK melalui pemindaian QR Code siswa**, demi menjaga privasi dan keamanan data siswa saat di luar jam sekolah.
 
@@ -16,8 +16,12 @@ Aktivasi pelacakan lokasi **hanya bisa dilakukan oleh Guru BK melalui pemindaian
 
 | Role | Hak Akses & Fitur |
 |---|---|
-| **Siswa** | - Login menggunakan NIS & Kata Sandi.<br>- Menampilkan Dynamic QR Code identitas untuk dipindai Guru BK saat Masuk & Pulang.<br>- Mengirimkan data koordinat GPS ke sistem setelah absensi masuk diaktifkan.<br>- Melihat riwayat presensi mandiri dan status pelacakan diri. |
-| **Guru BK** | - Login menggunakan Email & Kata Sandi Guru BK.<br>- Memindai QR Code Siswa untuk mencatat absensi masuk & mengaktifkan tracking lokasi.<br>- Memindai QR Code Siswa untuk mencatat absensi pulang & menonaktifkan tracking lokasi.<br>- Dashboard pemantauan real-time: statistik siswa hadir, izin, di luar area, belum aktif.<br>- Peta digital pemantauan geofencing (radius area sekolah, default 500m).<br>- Daftar log peringatan pelanggaran (siswa keluar radius atau sinyal GPS hilang/tidak terpantau). |
+| **Siswa** | - Login menggunakan NIS & kata sandi melalui satu tombol login.<br>- Menampilkan QR identitas untuk dipindai Guru BK saat Masuk & Pulang.<br>- Mengirimkan koordinat GPS setelah absensi masuk diaktifkan.<br>- Melihat status pelacakan dan riwayat presensi milik akun sendiri; tidak dapat membuka peta atau presensi siswa lain. |
+| **Guru BK** | - Login menggunakan email & kata sandi; peran dibaca otomatis dari akun.<br>- Memindai QR siswa untuk mencatat Masuk/Pulang dan mengatur tracking lokasi.<br>- Dashboard, daftar presensi, peta, dan peringatan menggunakan data Supabase; halaman menampilkan keadaan kosong atau error bila data belum tersedia.<br>- Mengatur nama sekolah, koordinat, dan radius aman melalui peta.<br>- Mengubah kata sandi dan foto profil melalui tab Profil.<br>- Melihat serta mengunduh rekap presensi per kelas dan semester dalam format Excel. |
+
+Ilustrasi dan logo pada halaman login menggunakan aset dari folder `design-ui`. Tombol login tunggal menentukan peran dari akun yang cocok di tabel `users`; aplikasi tidak menyediakan akun demo atau fallback login offline. Nama sekolah, koordinat, dan radius tersinkron melalui baris `id = 1` pada tabel Supabase `school_settings`. Nama dan foto profil disimpan untuk akun pengguna dan diperbarui pada tampilan aplikasi yang relevan.
+
+**Konfigurasi Supabase wajib dilakukan sebelum menjalankan aplikasi.** Pastikan tabel `users`, `attendance`, `locations`, dan `school_settings` beserta RPC login, pengaturan sekolah, profil, dan akses presensi telah disiapkan sesuai skema yang digunakan aplikasi. RPC akses data harus memverifikasi kredensial dan hanya mengembalikan data yang diperlukan. Jangan memberi `GRANT SELECT` publik pada tabel `users`, `attendance`, atau `locations`. Jangan menaruh service-role key di aplikasi. Pengaturan `school_settings` menggunakan Realtime; data lain diperbarui berkala. Kata sandi sesi hanya tersimpan di memori aplikasi, sehingga pengguna harus login lagi setelah aplikasi ditutup.
 
 ---
 
@@ -37,7 +41,7 @@ Aktivasi pelacakan lokasi **hanya bisa dilakukan oleh Guru BK melalui pemindaian
                                     │
                                     ▼
                  [ GPS Tracking Siswa Mulai DIAKTIFKAN ]
-               (Android: Background Service | iOS: Foreground)
+               (selama aplikasi siswa aktif/terbuka)
                                     │
                                     ▼
                [ Guru BK Memantau Posisi Siswa via Peta Digital ]
@@ -67,64 +71,113 @@ Aktivasi pelacakan lokasi **hanya bisa dilakukan oleh Guru BK melalui pemindaian
 
 | Kebutuhan Rencana | Status Saat Ini | Detail Implementasi Codebase | Kekurangan / Backlog Selanjutnya |
 |---|---|---|---|
-| **1. Role-Based Login** | ✅ **Selesai (Supabase DB)** | Validasi kredensial langsung ke tabel `users` di Supabase (fallback lokal saat offline/testing). Sesi disimpan via `SharedPreferences`. | - |
+| **1. Role-Based Login** | ✅ **Selesai (Supabase DB)** | Satu tombol login memeriksa kredensial melalui RPC `login_presloc` dan membuka halaman sesuai peran akun. Kata sandi sesi hanya tersimpan di memori selama aplikasi berjalan; tidak ada fallback akun demo. | - |
 | **2. Dynamic QR Code Siswa** | ✅ **Selesai** | `qr_flutter` merender QR sungguhan berisi format `PRESLOC|<NIS>|<timestamp>` dengan hitung mundur auto-refresh tiap 3 menit. | - |
-| **3. Scan QR Masuk & Pulang** | ✅ **Selesai (Kamera & DB)** | `mobile_scanner` pada Android/iOS di `ScanPage`, deteksi kode `PRESLOC`, switch mode Masuk/Pulang, update tabel `attendance` di Supabase. | - |
-| **4. Aktivasi/Nonaktif GPS via QR** | ✅ **Selesai (Realtime Sync)** | Guru BK konfirmasi Masuk -> `attendance.is_tracking_active = true`. HP Siswa secara realtime mendeteksi dan mengaktifkan pengiriman GPS. Mode Pulang menonaktifkan pelacakan. | - |
+| **3. Scan QR Masuk & Pulang** | ✅ **Selesai (Kamera & DB)** | `mobile_scanner` tersedia di Android/iOS pada `ScanPage`, mendeteksi kode `PRESLOC` dan menggunakan RPC untuk mencatat tabel `attendance`. | Pemindaian kamera tidak tersedia di browser desktop. |
+| **4. Aktivasi/Nonaktif GPS via QR** | ✅ **Selesai (Pengecekan Berkala)** | Guru BK konfirmasi Masuk -> `attendance.is_tracking_active = true`. HP siswa memeriksa status presensi secara berkala dan mengaktifkan pengiriman GPS. Mode Pulang menonaktifkan pelacakan. | - |
 | **5. Pengiriman Lokasi Siswa** | ✅ **Selesai (Auto Loop)** | Begitu presensi Masuk aktif, HP Siswa mengirim koordinat ke tabel `locations` setiap 15 detik selama aplikasi dibuka. | Lanjutan: Background foreground service untuk Android saat diminimize. |
 | **6. Background Tracking (Android/iOS)** | ⚠️ **Sebagian (Foreground Active)** | Pelacakan otomatis aktif selama aplikasi berjalan di layar. | Perlu pustaka `flutter_background_service` untuk tracking saat layar HP mati / diminimize. |
-| **7. Peta Real-time Geofencing** | ✅ **Selesai (Live Stream)** | `MapPage` membaca data GPS riil siswa dari tabel `locations` Supabase, menghitung jarak meter ke sekolah (`Geolocator.distanceBetween`), dan menandai status "Aman" / "Di Luar Area". | Lanjutan: Peta interaktif OpenStreetMap (`flutter_map`) / Google Maps. |
-| **8. Alur Deteksi Pelanggaran** | ✅ **Selesai (Live Warnings)** | `WarningPage` mendeteksi siswa > 500m dari sekolah ("Di Luar Area") dan deteksi timeout jika koordinat GPS tidak terkirim > 5 menit ("Tidak Terpantau"). | - |
+| **7. Peta Geofencing** | ✅ **Selesai (Pengecekan Berkala)** | `MapPage` membaca data GPS siswa melalui RPC, menghitung jarak meter ke sekolah (`Geolocator.distanceBetween`), dan menandai status "Aman" / "Di Luar Area". | Pembaruan bergantung pada koneksi dan pengiriman lokasi dari perangkat siswa. |
+| **8. Alur Deteksi Pelanggaran** | ✅ **Selesai (Pengecekan Berkala)** | `WarningPage` mendeteksi siswa di luar radius sekolah yang dikonfigurasi dan lokasi yang tidak diperbarui lebih dari 5 menit. | Bukan sistem notifikasi push server-side; aplikasi Guru BK harus berjalan untuk memeriksa dan menampilkan peringatan. |
 
 ---
 
-## 🔑 Akun Uji Coba (Demo Credentials)
+## 🔑 Akun
 
-| Role | Identitas (Email / NIS) | Kata Sandi | Halaman yang Dituju |
-|---|---|---|---|
-| **Siswa** | `0064629105` | `123456` | Beranda Siswa (QR Code & Status Presensi) |
-| **Guru BK** | `guru@presloc` | `123456` | Dashboard Guru BK (Scanner, Peta, Daftar Kehadiran, Peringatan) |
+Aplikasi tidak menyertakan akun demo. Tambahkan akun Guru BK melalui prosedur administrasi Supabase yang aman. Akun siswa dapat ditambahkan melalui menu **Siswa → Import Excel** dengan kolom `Nama`, `NIS`, `Kelas` pada baris pertama; akun baru menggunakan kata sandi awal `123456` dan diminta menggantinya saat login pertama. Jangan memasukkan data pribadi nyata ke berkas contoh atau repositori.
+
+---
+
+## ⚠️ Kesiapan dan Batasan Penggunaan
+
+Aplikasi dapat dijalankan untuk demonstrasi dan uji coba terbatas setelah Supabase dikonfigurasi. **Belum direkomendasikan untuk penggunaan produksi dengan data siswa sungguhan** tanpa penguatan keamanan dan pengujian operasional lebih lanjut:
+
+- Mekanisme login aplikasi saat ini memeriksa kredensial melalui RPC dan belum memakai Supabase Auth. Migrasikan autentikasi ke Supabase Auth serta tegakkan RLS berdasarkan sesi pengguna sebelum penggunaan produksi.
+- Jangan menyimpan kata sandi dalam bentuk teks biasa. Migrasikan akun dan mekanisme perubahan kata sandi ke penyimpanan autentikasi yang aman.
+- Lokasi GPS berasal dari perangkat siswa dan tidak dapat dianggap tahan manipulasi. Evaluasi kebijakan, persetujuan, retensi, serta akses ke data lokasi siswa.
+- Pelacakan lokasi berjalan saat aplikasi siswa aktif/terbuka; background tracking saat aplikasi diminimalkan belum dijamin.
+- Peringatan diproses oleh aplikasi Guru BK yang berjalan, bukan push notification server yang dijamin terkirim.
+- Uji izin kamera/lokasi, jaringan buruk/terputus, presensi masuk-pulang, pembaruan geofence, impor siswa, rekap, serta pemulihan akun pada perangkat nyata sebelum digunakan.
+- APK release saat ini perlu konfigurasi signing key milik pemilik aplikasi sebelum distribusi resmi. Jangan membagikan APK yang ditandatangani dengan debug key sebagai rilis produksi.
+
+### Uji dengan laptop dan HP
+
+Laptop dapat menjalankan versi web sementara HP Android menjalankan APK, dan keduanya mengakses Supabase yang sama:
+
+```powershell
+# Laptop: jalankan web di Edge
+flutter run -d edge
+
+# HP Android tersambung USB dengan USB debugging aktif
+flutter devices
+flutter run -d <id_perangkat_android>
+```
+
+Gunakan akun Guru BK di satu perangkat dan akun siswa di perangkat lain. Browser desktop tidak mendukung pemindaian QR pada aplikasi ini, jadi pengujian alur scan kamera yang sesungguhnya memerlukan HP dengan kamera untuk akun Guru BK dan perangkat siswa yang menampilkan QR. Laptop dapat dipakai sebagai perangkat tambahan untuk memantau dashboard, tetapi bukan pengganti pengujian GPS pada HP.
 
 ---
 
 ## 🚀 Panduan Menjalankan Proyek (Flutter & Dart)
 
 ### 1. Kesiapan SDK
-- **Flutter SDK**: `Flutter 3.47.8` (Dart `3.13.7`)
-- **Lokasi Flutter SDK di komputer ini**: `D:\SDK\flutter\bin`
-- *(Opsional) Jika command `flutter` belum dikenali di terminal:*
-  Tambahkan `D:\SDK\flutter\bin` ke System Environment Variable `PATH`, atau panggil langsung menggunakan path absolut:
-  `& "D:\SDK\flutter\bin\flutter.bat" <command>`
+- Pasang Flutter SDK dan pastikan `flutter doctor -v` menunjukkan kebutuhan platform yang akan dipakai tersedia.
+- Jika PowerShell tidak mengenali `flutter`, tambahkan folder `bin` Flutter SDK ke `PATH`, atau panggil `flutter.bat` memakai path lengkap:
+  ```powershell
+  & "D:\SDK\flutter\bin\flutter.bat" doctor -v
+  ```
+- **Android Studio tidak wajib.** Untuk membangun APK, pasang Android SDK Command-line Tools untuk Windows dari [halaman unduhan Android Studio](https://developer.android.com/studio#command-line-tools-only). Ekstrak isi paket sehingga `sdkmanager.bat` berada di `D:\Android\Sdk\cmdline-tools\latest\bin\sdkmanager.bat`.
+- `sdkmanager` membutuhkan Java/JDK yang sesuai dengan versi Android Gradle Plugin proyek. Pastikan `java -version` berhasil sebelum menginstal paket Android.
+- Konfigurasikan Flutter dan terima lisensi Android:
+  ```powershell
+  $Sdk = "D:\Android\Sdk"
+  & "D:\SDK\flutter\bin\flutter.bat" config --android-sdk $Sdk
+  & "$Sdk\cmdline-tools\latest\bin\sdkmanager.bat" "--sdk_root=$Sdk" --licenses
+  ```
+  Ketik `y` untuk lisensi yang diminta. Instal NDK yang diminta oleh proyek (saat ini `28.2.13676358`) melalui SDK Manager:
+  ```powershell
+  & "$Sdk\cmdline-tools\latest\bin\sdkmanager.bat" "--sdk_root=$Sdk" "platform-tools" "ndk;28.2.13676358"
+  ```
+- Pada `android/local.properties` lokal (jangan commit file ini), pastikan `sdk.dir` menunjuk ke lokasi SDK yang benar, misalnya `sdk.dir=D:\\Android\\Sdk`. Folder SDK/NDK dapat ditempatkan di drive lain yang memiliki ruang cukup.
+- Jika build gagal karena folder NDK tidak lengkap atau `source.properties` hilang, hapus hanya direktori versi NDK yang disebutkan pada pesan error, lalu pasang ulang versi tersebut melalui `sdkmanager`.
 
 ### 2. Perintah Menjalankan Aplikasi
 
+Ambil dependency setelah clone atau saat `pubspec.yaml` berubah:
+```powershell
+& "D:\SDK\flutter\bin\flutter.bat" pub get
+```
+
 #### A. Menjalankan di Web Browser (Chrome / Edge):
 ```powershell
-flutter run -d chrome
-# atau
-flutter run -d edge
+& "D:\SDK\flutter\bin\flutter.bat" run -d edge
 ```
-*Catatan Web: Fitur kamera hardware scanner dimatikan di browser web demi kompatibilitas (muncul fallback text), namun UI beranda, QR generator, dashboard guru, daftar siswa, dan peta bekerja normal.*
+*Catatan Web: Pemindai kamera tersedia di Android/iOS. Pada browser desktop, aplikasi menampilkan pemberitahuan bahwa scanner memerlukan perangkat mobile; tidak ada scan simulasi.*
 
 #### B. Menjalankan di Desktop Windows:
 ```powershell
-flutter run -d windows
+& "D:\SDK\flutter\bin\flutter.bat" run -d windows
 ```
 
 #### C. Menjalankan di Android (Device Fisik / Emulator):
 ```powershell
-flutter devices
-flutter run -d <id_perangkat_android>
+& "D:\SDK\flutter\bin\flutter.bat" devices
+& "D:\SDK\flutter\bin\flutter.bat" run -d <id_perangkat_android>
 ```
 *(Direkomendasikan untuk uji coba kamera pemindai QR dan GPS geofencing asli).*
+
+#### D. Membuat APK
+```powershell
+& "D:\SDK\flutter\bin\flutter.bat" build apk --release
+```
+Hasil build berada di `build\app\outputs\flutter-apk\app-release.apk`. Konfigurasi Android saat ini menggunakan debug signing; jangan distribusikan hasil tersebut sebagai rilis produksi. Buat dan konfigurasi signing key privat sebelum rilis resmi, dan simpan key serta kata sandinya di luar repositori.
 
 ### 3. Pemeriksaan Kode & Pengujian (Unit & Widget Test)
 ```powershell
 # Analisis kode
-flutter analyze
+& "D:\SDK\flutter\bin\flutter.bat" analyze
 
 # Jalankan pengujian otomatis
-flutter test
+& "D:\SDK\flutter\bin\flutter.bat" test
 ```
 
 ---
@@ -134,22 +187,14 @@ flutter test
 ```text
 apkflutter/
 ├── lib/
-│   └── main.dart            # Seluruh alur utama UI & Mock logic (Login, Siswa, Guru BK, Scanner, Peta)
+│   └── main.dart            # Alur UI, login, siswa, Guru BK, scanner, dan peta
 ├── android/                 # Konfigurasi perizinan Android (Camera, Fine/Coarse Location)
 ├── ios/                     # Konfigurasi perizinan iOS (NSCameraUsageDescription, Location)
 ├── web/                     # Konfigurasi Flutter Web runner
 ├── test/
-│   ├── widget_test.dart     # Widget testing untuk form login siswa & guru
-│   └── screenshots/         # Kumpulan tangkapan layar antarmuka aplikasi
+│   └── widget_test.dart     # Widget tests untuk alur dan tampilan aplikasi
+├── design-ui/               # Aset visual UI
 ├── pubspec.yaml             # Daftar dependencies pustaka eksternal
 ├── README.md                # Dokumentasi utama & panduan serah terima proyek kelompok
 └── DOKUMENTASI_PROYEK.md    # Detail teknis implementasi & laporan
 ```
-
----
-
-## 🛠️ Rekomendasi Langkah Kerja untuk Anggota Kelompok Selanjutnya:
-1. **Langkah 1 (Backend & Database Realtime)**: Hubungkan aplikasi ke **Firebase Firestore** atau **Supabase**. Buat tabel `users`, `attendance`, dan `locations` agar HP Guru dan HP Siswa tersinkronisasi online.
-2. **Langkah 2 (Push Trigger Presensi Masuk)**: Saat Guru BK klik "Konfirmasi Presensi Masuk", kirim status `is_tracking_active: true` ke dokumen siswa di backend. HP siswa mendengarkan perubahan ini dan otomatis mengaktifkan GPS.
-3. **Langkah 3 (Background Location Service)**: Pasang `flutter_background_service` di sisi Siswa agar GPS tetap mengirim koordinat meskipun layar HP mati atau aplikasi dibuka di belakang layar.
-4. **Langkah 4 (Peta Interaktif Asli)**: Ganti `CustomPainter` pada `MapPage` dengan library `flutter_map` (OpenStreetMap - gratis tanpa API key) atau `google_maps_flutter` agar titik lokasi siswa tampil akurat di atas peta bumi sungguhan.
