@@ -26,6 +26,12 @@ void main() {
     expect(loaded.schoolName, 'SMK Nusantara');
   });
 
+  test('Attendance is checked out only when a departure time is recorded', () {
+    expect(hasCheckedOutToday({'jam_pulang': '15:30'}), isTrue);
+    expect(hasCheckedOutToday({'jam_pulang': null}), isFalse);
+    expect(hasCheckedOutToday({'jam_pulang': ''}), isFalse);
+  });
+
   testWidgets('Login uses one automatic-role action without demo accounts',
       (tester) async {
     await tester.pumpWidget(const PreslocApp());
@@ -59,6 +65,13 @@ void main() {
     await tester.pumpWidget(const MaterialApp(home: StudentShell()));
     await tester.pumpAndSettle();
 
+    final navigationBar = tester.widget<NavigationBar>(
+      find.byType(NavigationBar),
+    );
+    expect(
+      navigationBar.labelBehavior,
+      NavigationDestinationLabelBehavior.alwaysShow,
+    );
     expect(find.text('Peta Area'), findsNothing);
     expect(find.text('Presensi Saya'), findsOneWidget);
 
@@ -71,6 +84,23 @@ void main() {
     );
     expect(find.text('Dina Novita'), findsNothing);
     expect(find.text('Bagas Pratama'), findsNothing);
+  });
+
+  testWidgets('Guru navigation only shows the selected destination label',
+      (tester) async {
+    await tester.pumpWidget(const MaterialApp(home: GuruShell()));
+    await tester.pump();
+
+    final navigationBar = tester.widget<NavigationBar>(
+      find.byType(NavigationBar),
+    );
+    expect(
+      navigationBar.labelBehavior,
+      NavigationDestinationLabelBehavior.onlyShowSelected,
+    );
+    expect(navigationBar.destinations, hasLength(7));
+
+    await tester.pumpWidget(const SizedBox.shrink());
   });
 
   testWidgets('Student attendance shows retry when session is unavailable',

@@ -19,6 +19,9 @@ Aplikasi **PRESLOC** dibuat untuk membantu pihak sekolah, khususnya **Guru Bimbi
    - Memantau sebaran lokasi siswa secara real-time pada peta digital.
    - Menerima notifikasi otomatis (geofencing) jika siswa berada di luar radius area sekolah atau tidak mengirim pembaruan lokasi.
    - Memindai kembali QR Code siswa saat jam kepulangan untuk menutup presensi dan mematikan pelacakan GPS.
+   - Peringatan radius dan jumlah siswa di luar area hanya berlaku untuk siswa yang belum tercatat pulang pada hari tersebut.
+
+Pada navigasi bawah Guru BK, label menu hanya ditampilkan pada tab yang sedang dipilih agar tujuh menu tetap lebih ringkas di layar ponsel. Navigasi siswa tetap menampilkan seluruh label.
 
 ---
 
@@ -97,4 +100,3 @@ Aplikasi **PRESLOC** dibuat untuk membantu pihak sekolah, khususnya **Guru Bimbi
 - [Laporan_Progres_Mingguan.docx](file:///d:/Tugas%20Kuliah/SEM%205/Pemrograman%20Mobile/Project_school/apkflutter/Laporan_Progres_Mingguan.docx) : Berkas laporan mingguan lengkap dengan tangkapan layar (screenshot) untuk dikumpulkan.
 - [lib/main.dart](file:///d:/Tugas%20Kuliah/SEM%205/Pemrograman%20Mobile/Project_school/apkflutter/lib/main.dart) : Source code utama aplikasi PRESLOC.
 - `test/screenshots/` : Folder kumpulan screenshot layar aplikasi yang diekstrak.
-

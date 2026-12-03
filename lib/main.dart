@@ -147,6 +147,18 @@ Future<void> showLocalNotification({
   } catch (_) {}
 }
 
+Future<void> cancelLocalNotification({required int id}) async {
+  if (kIsWeb) return;
+  try {
+    await flutterLocalNotificationsPlugin.cancel(id);
+  } catch (error) {
+    debugPrint('Gagal menghapus notifikasi lokal: $error');
+  }
+}
+
+bool hasCheckedOutToday(Map<String, dynamic> attendance) =>
+    (attendance['jam_pulang'] as String?)?.isNotEmpty == true;
+
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
   await initNotificationService();
@@ -2228,6 +2240,7 @@ class _GuruShellState extends State<GuruShell> {
       body: pages[index],
       bottomNavigationBar: _BottomBar(
         index: index,
+        showOnlySelectedLabel: true,
         labels: const [
           'Pantauan',
           'Scan',
@@ -2329,12 +2342,20 @@ class _GuruDashboardState extends State<GuruDashboard> {
           List<Map<String, dynamic>>.from(data['attendance'] as List);
       final locations =
           List<Map<String, dynamic>>.from(data['locations'] as List);
+      final checkedOutStudentIds = attendance
+          .where(hasCheckedOutToday)
+          .map((row) => row['student_id'] as String)
+          .toSet();
+      final activeLocations = locations
+          .where((location) =>
+              !checkedOutStudentIds.contains(location['student_id']))
+          .toList();
       final totalStudents = students.length;
       final hadir = attendance
           .where((row) => (row['jam_masuk'] as String?)?.isNotEmpty == true)
           .length;
       final geofence = await GeofenceSettings.load();
-      final outside = locations.where((l) {
+      final outside = activeLocations.where((l) {
         final latitude = (l['latitude'] as num?)?.toDouble();
         final longitude = (l['longitude'] as num?)?.toDouble();
         if (latitude == null || longitude == null) return false;
@@ -2351,7 +2372,7 @@ class _GuruDashboardState extends State<GuruDashboard> {
       setState(() {
         hadirCount = hadir;
         diLuarAreaCount = outside;
-        hasLocationData = locations.isNotEmpty;
+        hasLocationData = activeLocations.isNotEmpty;
         belumAktifCount =
             (totalStudents - hadir) > 0 ? (totalStudents - hadir) : 0;
         this.totalStudents = totalStudents;
@@ -4143,12 +4164,28 @@ class _MapPageState extends State<MapPage> {
   Future<void> _fetchLocations() async {
     try {
       final settings = await GeofenceSettings.load();
-      final locs = await fetchGuruData('locations') as List;
+      final results = await Future.wait([
+        fetchGuruData('locations'),
+        fetchGuruData(
+          'attendance_today',
+          startDate: DateTime.now(),
+        ),
+      ]);
+      final locs = results[0] as List;
+      final attendanceData = Map<String, dynamic>.from(results[1] as Map);
+      final attendance = List<Map<String, dynamic>>.from(
+        attendanceData['attendance'] as List,
+      );
+      final checkedOutStudentIds = attendance
+          .where(hasCheckedOutToday)
+          .map((row) => row['student_id'] as String)
+          .toSet();
 
       final List<Map<String, dynamic>> list = [];
       for (final rawLocation in locs) {
         final l = Map<String, dynamic>.from(rawLocation as Map);
         final sid = l['student_id'] as String;
+        if (checkedOutStudentIds.contains(sid)) continue;
         final nama = l['nama'] as String? ?? 'Siswa';
         final nis = l['nis_or_email'] as String? ?? '';
         final kelas = l['kelas'] as String? ?? '';
@@ -4914,8 +4951,25 @@ class _WarningPageState extends State<WarningPage> {
     try {
       final geofence =
           await GeofenceSettings.load().timeout(const Duration(seconds: 15));
-      final locs = await fetchGuruData('warnings')
-          .timeout(const Duration(seconds: 15)) as List;
+      final results = await Future.wait([
+        fetchGuruData('warnings').timeout(const Duration(seconds: 15)),
+        fetchGuruData(
+          'attendance_today',
+          startDate: DateTime.now(),
+        ).timeout(const Duration(seconds: 15)),
+      ]);
+      final locs = results[0] as List;
+      final attendanceData = Map<String, dynamic>.from(results[1] as Map);
+      final attendance = List<Map<String, dynamic>>.from(
+        attendanceData['attendance'] as List,
+      );
+      final checkedOutStudentIds = attendance
+          .where(hasCheckedOutToday)
+          .map((row) => row['student_id'] as String)
+          .toSet();
+      for (final studentId in checkedOutStudentIds) {
+        await cancelLocalNotification(id: studentId.hashCode);
+      }
 
       final nowClock = DateTime.now();
       final timeStr = '${nowClock.hour.toString().padLeft(2, '0')}:'
@@ -4926,6 +4980,7 @@ class _WarningPageState extends State<WarningPage> {
       for (final rawLocation in locs) {
         final l = Map<String, dynamic>.from(rawLocation as Map);
         final sid = l['student_id'] as String;
+        if (checkedOutStudentIds.contains(sid)) continue;
         final nama = l['nama'] as String? ?? 'Siswa';
         final kelas = l['kelas'] as String? ?? 'Kelas';
         final storedDistance = (l['jarak_meter'] as num?)?.toDouble() ?? 0;
@@ -5306,12 +5361,14 @@ class _BottomBar extends StatelessWidget {
     required this.labels,
     required this.icons,
     required this.onTap,
+    this.showOnlySelectedLabel = false,
   });
 
   final int index;
   final List<String> labels;
   final List<IconData> icons;
   final ValueChanged<int> onTap;
+  final bool showOnlySelectedLabel;
 
   @override
   Widget build(BuildContext context) {
@@ -5320,6 +5377,9 @@ class _BottomBar extends StatelessWidget {
       onDestinationSelected: onTap,
       backgroundColor: Colors.white,
       indicatorColor: AppColors.maroonSoft,
+      labelBehavior: showOnlySelectedLabel
+          ? NavigationDestinationLabelBehavior.onlyShowSelected
+          : NavigationDestinationLabelBehavior.alwaysShow,
       destinations: List.generate(
         labels.length,
         (i) => NavigationDestination(
