@@ -159,6 +159,10 @@ Future<void> cancelLocalNotification({required int id}) async {
 bool hasCheckedOutToday(Map<String, dynamic> attendance) =>
     (attendance['jam_pulang'] as String?)?.isNotEmpty == true;
 
+bool isTrackingAttendanceToday(Map<String, dynamic> attendance) =>
+    (attendance['jam_masuk'] as String?)?.isNotEmpty == true &&
+    !hasCheckedOutToday(attendance);
+
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
   await initNotificationService();
@@ -247,6 +251,7 @@ Future<dynamic> runGuruAction(
   String? mode,
   String? attendanceTime,
   String? attendanceDate,
+  String? qrToken,
   List<Map<String, String>>? rows,
 }) {
   final params = <String, dynamic>{
@@ -264,6 +269,7 @@ Future<dynamic> runGuruAction(
   if (attendanceDate != null) {
     params['p_attendance_date'] = attendanceDate;
   }
+  if (qrToken != null) params['p_qr_token'] = qrToken;
   if (rows != null) params['p_rows'] = rows;
   return supabase
       .rpc('presloc_guru_action', params: params)
@@ -282,6 +288,18 @@ Future<dynamic> fetchStudentData(String kind) {
         params: params,
       )
       .timeout(supabaseRequestTimeout);
+}
+
+String? extractQrToken(String payload) {
+  final parts = payload.split('|');
+  if (parts.length != 2 ||
+      parts[0] != 'PRESLOC' ||
+      !RegExp(
+        r'^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$',
+      ).hasMatch(parts[1])) {
+    return null;
+  }
+  return parts[1];
 }
 
 String _formatDate(DateTime date) =>
@@ -1382,6 +1400,8 @@ class _StudentHomePageState extends State<StudentHomePage> {
   String studentKelas = '';
   String studentProfileImage = '';
   int secondsRemaining = 180;
+  bool _qrTokenRefreshing = false;
+  String? qrTokenError;
   Timer? _timer;
   Timer? _gpsTimer;
   StreamSubscription<Position>? _positionStreamSub;
@@ -1400,17 +1420,19 @@ class _StudentHomePageState extends State<StudentHomePage> {
     _initStudentData();
     _timer = Timer.periodic(const Duration(seconds: 1), (_) {
       if (!mounted) return;
+      var shouldRefreshQr = false;
       setState(() {
         if (studentNis.isEmpty) {
           return;
         } else if (secondsRemaining > 0) {
           secondsRemaining--;
-        } else {
-          secondsRemaining = 180;
-          qrData =
-              'PRESLOC|$studentNis|${DateTime.now().millisecondsSinceEpoch}';
+          if (secondsRemaining == 0) {
+            qrData = '';
+            shouldRefreshQr = true;
+          }
         }
       });
+      if (shouldRefreshQr) _refreshQrToken();
     });
   }
 
@@ -1437,17 +1459,73 @@ class _StudentHomePageState extends State<StudentHomePage> {
       studentNis = nis;
       studentKelas = kelas;
       studentProfileImage = profileImage;
-      qrData = nis.isEmpty
-          ? ''
-          : 'PRESLOC|$studentNis|${DateTime.now().millisecondsSinceEpoch}';
+      qrData = '';
     });
 
     if (id.isNotEmpty) {
+      _refreshQrToken();
       _refreshStudentAttendance();
       _attendanceRefreshTimer =
           Timer.periodic(const Duration(seconds: 20), (_) {
         _refreshStudentAttendance();
       });
+    }
+  }
+
+  Future<bool> _refreshQrToken() async {
+    if (studentNis.isEmpty || !PreslocSession.isActive || _qrTokenRefreshing) {
+      return false;
+    }
+    _qrTokenRefreshing = true;
+    if (mounted) {
+      setState(() {
+        qrData = '';
+        secondsRemaining = 0;
+        qrTokenError = null;
+      });
+    }
+    try {
+      final result = await supabase
+          .rpc(
+            'presloc_issue_student_qr',
+            params: PreslocSession.credentials,
+          )
+          .timeout(supabaseRequestTimeout);
+      if (result is! Map ||
+          result['token'] is! String ||
+          result['expires_at'] is! String) {
+        throw const FormatException('Respons token QR tidak valid.');
+      }
+      final expiresAt =
+          DateTime.parse(result['expires_at'] as String).toLocal();
+      final locationSent = await _sendLocationOnce();
+      if (!mounted) return false;
+      final tokenSecondsRemaining =
+          expiresAt.difference(DateTime.now()).inSeconds;
+      if (tokenSecondsRemaining <= 0) {
+        throw StateError('Token QR kedaluwarsa sebelum dapat ditampilkan.');
+      }
+      setState(() {
+        qrData = 'PRESLOC|${result['token']}';
+        secondsRemaining = tokenSecondsRemaining;
+        qrTokenError = locationSent
+            ? (isInsideSchool == false
+                ? 'Lokasi terkirim, tetapi Masuk hanya berlaku dalam radius sekolah. Pulang tetap bisa.'
+                : null)
+            : 'Lokasi belum terkirim. Masuk perlu GPS terbaru; Pulang tetap bisa.';
+      });
+      return true;
+    } catch (error) {
+      debugPrint('Gagal membuat token QR siswa: $error');
+      if (!mounted) return false;
+      setState(() {
+        qrData = '';
+        secondsRemaining = 0;
+        qrTokenError = 'Gagal membuat QR. Periksa koneksi, lalu coba lagi.';
+      });
+      return false;
+    } finally {
+      _qrTokenRefreshing = false;
     }
   }
 
@@ -1519,8 +1597,8 @@ class _StudentHomePageState extends State<StudentHomePage> {
     _positionStreamSub = null;
   }
 
-  Future<void> _handlePositionUpdate(Position pos) async {
-    if (studentId.isEmpty) return;
+  Future<bool> _handlePositionUpdate(Position pos) async {
+    if (studentId.isEmpty) return false;
     try {
       final geofence = await GeofenceSettings.load();
       final dist = Geolocator.distanceBetween(
@@ -1541,37 +1619,42 @@ class _StudentHomePageState extends State<StudentHomePage> {
         },
       ).timeout(supabaseRequestTimeout);
 
-      if (!mounted) return;
+      if (!mounted) return false;
       setState(() {
         lastDistance = dist;
         isInsideSchool = dist <= geofence.radiusMeters;
         lastUpdateLabel = 'Update ${TimeOfDay.now().format(context)} ($dist m)';
       });
+      return true;
     } catch (error) {
       debugPrint('Gagal mengirim lokasi siswa: $error');
+      return false;
     }
   }
 
-  Future<void> _sendLocationOnce() async {
-    if (studentId.isEmpty) return;
+  Future<bool> _sendLocationOnce() async {
+    if (studentId.isEmpty) return false;
     try {
       final serviceEnabled = await Geolocator.isLocationServiceEnabled();
-      if (!serviceEnabled) return;
+      if (!serviceEnabled) return false;
       var permission = await Geolocator.checkPermission();
       if (permission == LocationPermission.denied) {
         permission = await Geolocator.requestPermission();
       }
       if (permission == LocationPermission.denied ||
           permission == LocationPermission.deniedForever) {
-        return;
+        return false;
       }
       final pos = await Geolocator.getCurrentPosition(
         locationSettings: const LocationSettings(
           accuracy: LocationAccuracy.high,
         ),
       );
-      await _handlePositionUpdate(pos);
-    } catch (_) {}
+      return await _handlePositionUpdate(pos);
+    } catch (error) {
+      debugPrint('Gagal mengambil lokasi untuk presensi: $error');
+      return false;
+    }
   }
 
   @override
@@ -1794,12 +1877,20 @@ class _StudentHomePageState extends State<StudentHomePage> {
                       ],
                     ),
                     child: qrData.isEmpty
-                        ? const Center(
-                            child: Text(
-                              'QR belum tersedia. Muat ulang akun untuk mencoba lagi.',
-                              textAlign: TextAlign.center,
-                              style: TextStyle(color: AppColors.textMuted),
-                            ),
+                        ? Center(
+                            child: _qrTokenRefreshing
+                                ? const CircularProgressIndicator()
+                                : Padding(
+                                    padding: const EdgeInsets.all(12),
+                                    child: Text(
+                                      qrTokenError ??
+                                          'QR belum tersedia. Ketuk Perbarui Kode QR untuk mencoba lagi.',
+                                      textAlign: TextAlign.center,
+                                      style: const TextStyle(
+                                        color: AppColors.textMuted,
+                                      ),
+                                    ),
+                                  ),
                           )
                         : QrImageView(
                             data: qrData,
@@ -1812,22 +1903,28 @@ class _StudentHomePageState extends State<StudentHomePage> {
                           ),
                   ),
                   const SizedBox(height: 12),
-                  const Text(
-                    'Tunjukkan ke Guru BK saat Masuk atau Pulang',
-                    style:
-                        TextStyle(color: AppColors.textMuted, fontSize: 11.5),
+                  Text(
+                    qrTokenError ??
+                        (_qrTokenRefreshing
+                            ? 'Membuat QR aman...'
+                            : 'Tunjukkan ke Guru BK saat Masuk atau Pulang'),
+                    textAlign: TextAlign.center,
+                    style: TextStyle(
+                      color: qrTokenError == null
+                          ? AppColors.textMuted
+                          : AppColors.red,
+                      fontSize: 11.5,
+                    ),
                   ),
                   const SizedBox(height: 4),
                   TextButton.icon(
-                    onPressed: studentNis.isEmpty
+                    onPressed: studentNis.isEmpty || _qrTokenRefreshing
                         ? null
-                        : () {
-                            setState(() {
-                              secondsRemaining = 180;
-                              qrData =
-                                  'PRESLOC|$studentNis|${DateTime.now().millisecondsSinceEpoch}';
-                            });
-                            ScaffoldMessenger.of(context).showSnackBar(
+                        : () async {
+                            final messenger = ScaffoldMessenger.of(context);
+                            final refreshed = await _refreshQrToken();
+                            if (!mounted || !refreshed) return;
+                            messenger.showSnackBar(
                               const SnackBar(
                                   content: Text('Kode QR telah diperbarui')),
                             );
@@ -2342,13 +2439,13 @@ class _GuruDashboardState extends State<GuruDashboard> {
           List<Map<String, dynamic>>.from(data['attendance'] as List);
       final locations =
           List<Map<String, dynamic>>.from(data['locations'] as List);
-      final checkedOutStudentIds = attendance
-          .where(hasCheckedOutToday)
+      final trackingStudentIds = attendance
+          .where(isTrackingAttendanceToday)
           .map((row) => row['student_id'] as String)
           .toSet();
       final activeLocations = locations
-          .where((location) =>
-              !checkedOutStudentIds.contains(location['student_id']))
+          .where(
+              (location) => trackingStudentIds.contains(location['student_id']))
           .toList();
       final totalStudents = students.length;
       final hadir = attendance
@@ -2935,6 +3032,7 @@ class _ScanPageState extends State<ScanPage> {
   String scannedStudentName = 'Belum ada siswa dipindai';
   String scannedStudentInfo = '';
   String? scannedStudentId;
+  String? scannedQrToken;
   bool saving = false;
   MobileScannerController? scannerController;
 
@@ -2957,35 +3055,44 @@ class _ScanPageState extends State<ScanPage> {
   }
 
   Future<void> _onQrDetected(String rawValue) async {
-    final parts = rawValue.split('|');
-    final nis = parts.length > 1 ? parts[1] : rawValue;
+    final qrToken = extractQrToken(rawValue);
+    if (qrToken == null) return;
     setState(() {
-      scannedIdentity = '';
+      scannedIdentity = rawValue;
       scannedStudentId = null;
+      scannedQrToken = null;
       scannedStudentName = 'Memeriksa QR siswa...';
       scannedStudentInfo = '';
     });
 
     try {
-      final result = await fetchGuruData('scan_student', studentNis: nis);
+      final result = await supabase.rpc(
+        'presloc_scan_qr',
+        params: {
+          ...PreslocSession.credentials,
+          'p_qr_token': qrToken,
+        },
+      ).timeout(supabaseRequestTimeout);
       if (!mounted) return;
       if (result is Map) {
         final user = Map<String, dynamic>.from(result);
         setState(() {
-          scannedIdentity = rawValue;
           scannedStudentId = user['id'] as String?;
+          scannedQrToken = qrToken;
           scannedStudentName = user['nama'] as String? ?? 'Siswa';
-          scannedStudentInfo = 'Kelas: ${user['kelas'] ?? '-'} • NIS: $nis';
+          scannedStudentInfo =
+              'Kelas: ${user['kelas'] ?? '-'} • NIS: ${user['nis_or_email'] ?? '-'}';
         });
       } else {
         setState(() {
-          scannedStudentName = 'Akun siswa tidak ditemukan';
-          scannedStudentInfo = 'QR tidak terdaftar pada data siswa.';
+          scannedStudentName = 'QR tidak berlaku';
+          scannedStudentInfo = 'Kode QR kedaluwarsa atau sudah digunakan.';
         });
       }
     } catch (error) {
       if (!mounted) return;
       setState(() {
+        scannedIdentity = '';
         scannedStudentName = 'Gagal memeriksa QR';
         scannedStudentInfo = '$error';
       });
@@ -3005,6 +3112,14 @@ class _ScanPageState extends State<ScanPage> {
       );
       return;
     }
+    if (scannedQrToken == null) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          content: Text('Pindai QR baru yang masih berlaku terlebih dahulu.'),
+        ),
+      );
+      return;
+    }
     setState(() => saving = true);
     final attendanceTime = TimeOfDay.now().format(context);
 
@@ -3015,10 +3130,15 @@ class _ScanPageState extends State<ScanPage> {
         mode: mode,
         attendanceTime: attendanceTime,
         attendanceDate: todayIsoDate(),
+        qrToken: scannedQrToken,
       );
     } catch (error) {
       if (!mounted) return;
-      setState(() => saving = false);
+      setState(() {
+        saving = false;
+        scannedQrToken = null;
+        scannedIdentity = '';
+      });
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(content: Text('Presensi gagal disimpan: $error')),
       );
@@ -3026,16 +3146,57 @@ class _ScanPageState extends State<ScanPage> {
     }
 
     if (!mounted) return;
-    setState(() => saving = false);
-    ScaffoldMessenger.of(context).showSnackBar(
-      SnackBar(
-        content: Text(
-          mode == 'Masuk'
-              ? 'Presensi Masuk berhasil & Geofence GPS diaktifkan'
-              : 'Presensi Pulang berhasil & Geofence GPS dimatikan',
+    setState(() {
+      saving = false;
+      scannedQrToken = null;
+      scannedIdentity = '';
+    });
+    await showDialog<void>(
+      context: context,
+      barrierDismissible: false,
+      builder: (dialogContext) => AlertDialog(
+        icon: const Icon(
+          Icons.check_circle_outline_rounded,
+          color: AppColors.green,
+          size: 44,
         ),
+        title: Text('Presensi $mode Berhasil'),
+        content: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Text(
+              scannedStudentName,
+              style: const TextStyle(fontWeight: FontWeight.w800),
+            ),
+            const SizedBox(height: 4),
+            Text(scannedStudentInfo),
+            const SizedBox(height: 8),
+            Text('Waktu: $attendanceTime'),
+            const SizedBox(height: 8),
+            Text(
+              mode == 'Masuk'
+                  ? 'Pelacakan lokasi siswa telah diaktifkan.'
+                  : 'Pelacakan lokasi siswa telah dihentikan.',
+              style: const TextStyle(color: AppColors.textMuted),
+            ),
+          ],
+        ),
+        actions: [
+          FilledButton(
+            onPressed: () => Navigator.of(dialogContext).pop(),
+            style: FilledButton.styleFrom(backgroundColor: AppColors.maroon),
+            child: const Text('Tutup'),
+          ),
+        ],
       ),
     );
+    if (!mounted) return;
+    setState(() {
+      scannedStudentId = null;
+      scannedStudentName = 'Belum ada siswa dipindai';
+      scannedStudentInfo = '';
+    });
   }
 
   @override
@@ -3154,7 +3315,7 @@ class _ScanPageState extends State<ScanPage> {
                             : capture.barcodes.first;
                         final value = barcode?.rawValue;
                         if (value != null &&
-                            value.contains('PRESLOC') &&
+                            extractQrToken(value) != null &&
                             scannedIdentity != value) {
                           _onQrDetected(value);
                           ScaffoldMessenger.of(context).showSnackBar(
@@ -3282,7 +3443,7 @@ class _ScanPageState extends State<ScanPage> {
                     ),
                     child: const Row(
                       children: [
-                        Icon(Icons.location_on_outlined,
+                        Icon(Icons.verified_user_outlined,
                             color: AppColors.green),
                         SizedBox(width: 10),
                         Expanded(
@@ -3290,14 +3451,14 @@ class _ScanPageState extends State<ScanPage> {
                             crossAxisAlignment: CrossAxisAlignment.start,
                             children: [
                               Text(
-                                'Lokasi GPS Terverifikasi',
+                                'Validasi lokasi saat presensi masuk',
                                 style: TextStyle(
                                   fontWeight: FontWeight.w800,
                                   fontSize: 12,
                                 ),
                               ),
                               Text(
-                                'Dalam Radius Sekolah (15 m)',
+                                'Server memeriksa lokasi terbaru & radius sekolah',
                                 style: TextStyle(
                                   color: AppColors.green,
                                   fontSize: 11,
@@ -4176,8 +4337,8 @@ class _MapPageState extends State<MapPage> {
       final attendance = List<Map<String, dynamic>>.from(
         attendanceData['attendance'] as List,
       );
-      final checkedOutStudentIds = attendance
-          .where(hasCheckedOutToday)
+      final trackingStudentIds = attendance
+          .where(isTrackingAttendanceToday)
           .map((row) => row['student_id'] as String)
           .toSet();
 
@@ -4185,7 +4346,7 @@ class _MapPageState extends State<MapPage> {
       for (final rawLocation in locs) {
         final l = Map<String, dynamic>.from(rawLocation as Map);
         final sid = l['student_id'] as String;
-        if (checkedOutStudentIds.contains(sid)) continue;
+        if (!trackingStudentIds.contains(sid)) continue;
         final nama = l['nama'] as String? ?? 'Siswa';
         final nis = l['nis_or_email'] as String? ?? '';
         final kelas = l['kelas'] as String? ?? '';
@@ -4963,11 +5124,16 @@ class _WarningPageState extends State<WarningPage> {
       final attendance = List<Map<String, dynamic>>.from(
         attendanceData['attendance'] as List,
       );
-      final checkedOutStudentIds = attendance
-          .where(hasCheckedOutToday)
+      final trackingStudentIds = attendance
+          .where(isTrackingAttendanceToday)
           .map((row) => row['student_id'] as String)
           .toSet();
-      for (final studentId in checkedOutStudentIds) {
+      final locationStudentIds = locs
+          .map((location) => (location as Map)['student_id'] as String)
+          .toSet();
+      for (final studentId in locationStudentIds.difference(
+        trackingStudentIds,
+      )) {
         await cancelLocalNotification(id: studentId.hashCode);
       }
 
@@ -4980,7 +5146,7 @@ class _WarningPageState extends State<WarningPage> {
       for (final rawLocation in locs) {
         final l = Map<String, dynamic>.from(rawLocation as Map);
         final sid = l['student_id'] as String;
-        if (checkedOutStudentIds.contains(sid)) continue;
+        if (!trackingStudentIds.contains(sid)) continue;
         final nama = l['nama'] as String? ?? 'Siswa';
         final kelas = l['kelas'] as String? ?? 'Kelas';
         final storedDistance = (l['jarak_meter'] as num?)?.toDouble() ?? 0;

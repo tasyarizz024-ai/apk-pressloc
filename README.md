@@ -29,6 +29,14 @@ Repo ini menggunakan project Supabase yang dikonfigurasi di `lib/main.dart` mela
 
 File [`supabase/presloc_access_rpcs.sql`](./supabase/presloc_access_rpcs.sql) berisi RPC tambahan untuk data/aksi Guru BK, data/lokasi siswa, dan perubahan nama Guru BK. Jalankan di Supabase SQL Editor hanya jika RPC tersebut belum diterapkan. File ini **bukan migrasi database lengkap**: ia mengasumsikan tabel dan kolom yang digunakan aplikasi sudah ada, serta tidak membuat semua RPC dasar seperti login, pembaruan profil, dan pengaturan sekolah. Untuk project Supabase baru, siapkan skema dan seluruh RPC sesuai kontrak aplikasi terlebih dahulu. Jangan gunakan konfigurasi autentikasi saat ini untuk data siswa produksi tanpa penguatan keamanan.
 
+### Penguatan validasi presensi
+
+Setelah RPC akses dasar di atas tersedia, jalankan [`supabase/presloc_attendance_security.sql`](./supabase/presloc_attendance_security.sql) sekali melalui Supabase SQL Editor. Migrasi ini mengganti RPC presensi/lokasi dan menambahkan tabel privat token QR. Jangan menjalankannya sebelum helper `presloc_require_guru` dan `presloc_require_student` tersedia.
+
+Presensi **Masuk** kini memerlukan lokasi terakhir yang diterima server berumur maksimal 60 detik dan berada dalam radius `school_settings`; server menghitung jarak dari koordinat, bukan dari jarak/status yang dikirim aplikasi. Saat QR dibuat/diperbarui, aplikasi mengirim satu snapshot lokasi sebelum presensi (bukan tracking berkala); jika lokasi sudah lebih dari 60 detik, Guru BK perlu meminta siswa memperbarui QR sebelum mencoba lagi. Presensi **Pulang** memerlukan presensi Masuk hari ini. QR baru diterbitkan server, berlaku 3 menit, dan hanya dapat dipakai sekali untuk presensi. Tanggal serta waktu presensi ditetapkan server menggunakan zona waktu `Asia/Jakarta`.
+
+Validasi umur lokasi bukan bukti anti-pemalsuan GPS: koordinat tetap berasal dari perangkat siswa dan bisa dimanipulasi pada perangkat yang dikompromikan. Uji migrasi dengan akun uji dan perangkat nyata sebelum digunakan; siapkan akses Guru BK untuk membantu bila GPS/koneksi siswa tidak tersedia.
+
 ---
 
 ## 🔄 Perancangan Alur Sistem (System Flow)
@@ -78,7 +86,7 @@ File [`supabase/presloc_access_rpcs.sql`](./supabase/presloc_access_rpcs.sql) be
 | Kebutuhan Rencana | Status Saat Ini | Detail Implementasi Codebase | Kekurangan / Backlog Selanjutnya |
 |---|---|---|---|
 | **1. Role-Based Login** | ✅ **Selesai (Supabase DB)** | Satu tombol login memeriksa kredensial melalui RPC `login_presloc` dan membuka halaman sesuai peran akun. Kata sandi sesi hanya tersimpan di memori selama aplikasi berjalan; tidak ada fallback akun demo. | - |
-| **2. Dynamic QR Code Siswa** | ✅ **Selesai** | `qr_flutter` merender QR sungguhan berisi format `PRESLOC|<NIS>|<timestamp>` dengan hitung mundur auto-refresh tiap 3 menit. | - |
+| **2. Dynamic QR Code Siswa** | ✅ **Selesai** | `qr_flutter` merender token acak dari server; token berlaku 3 menit, dirotasi berkala, dan divalidasi sekali pakai saat presensi. | Memerlukan migrasi `supabase/presloc_attendance_security.sql` pada backend. |
 | **3. Scan QR Masuk & Pulang** | ✅ **Selesai (Kamera & DB)** | `mobile_scanner` tersedia di Android/iOS pada `ScanPage`, mendeteksi kode `PRESLOC` dan menggunakan RPC untuk mencatat tabel `attendance`. | Pemindaian kamera tidak tersedia di browser desktop. |
 | **4. Aktivasi/Nonaktif GPS via QR** | ✅ **Selesai (Pengecekan Berkala)** | Guru BK konfirmasi Masuk -> `attendance.is_tracking_active = true`. HP siswa memeriksa status presensi secara berkala dan mengaktifkan pengiriman GPS. Mode Pulang menonaktifkan pelacakan. | - |
 | **5. Pengiriman Lokasi Siswa** | ✅ **Selesai (Auto Loop)** | Begitu presensi Masuk aktif, HP Siswa mengirim koordinat ke tabel `locations` setiap 15 detik selama aplikasi dibuka. | Lanjutan: Background foreground service untuk Android saat diminimize. |

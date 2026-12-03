@@ -32,6 +32,29 @@ void main() {
     expect(hasCheckedOutToday({'jam_pulang': ''}), isFalse);
   });
 
+  test('Live tracking requires an arrival and no departure', () {
+    expect(
+      isTrackingAttendanceToday({'jam_masuk': '07:00', 'jam_pulang': ''}),
+      isTrue,
+    );
+    expect(
+      isTrackingAttendanceToday({'jam_masuk': '', 'jam_pulang': ''}),
+      isFalse,
+    );
+    expect(
+      isTrackingAttendanceToday({'jam_masuk': '07:00', 'jam_pulang': '15:00'}),
+      isFalse,
+    );
+  });
+
+  test('QR scanner accepts only server-token payloads', () {
+    const token = '6ba7b810-9dad-41d1-80b4-00c04fd430c8';
+    expect(extractQrToken('PRESLOC|$token'), token);
+    expect(extractQrToken('PRESLOC|123456|1764740000000'), isNull);
+    expect(extractQrToken('PRESLOC|not-a-token'), isNull);
+    expect(extractQrToken('OTHER|$token'), isNull);
+  });
+
   testWidgets('Login uses one automatic-role action without demo accounts',
       (tester) async {
     await tester.pumpWidget(const PreslocApp());

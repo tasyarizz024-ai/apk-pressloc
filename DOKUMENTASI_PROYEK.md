@@ -11,7 +11,7 @@ Aplikasi **PRESLOC** dibuat untuk membantu pihak sekolah, khususnya **Guru Bimbi
 
 ### Pembagian Hak Akses (Role-Based Access):
 1. **Siswa**:
-   - Menampilkan QR Code dinamis berisi identitas (NIS, Nama, Timestamp).
+   - Menampilkan QR Code berisi token acak dari server, bukan NIS langsung.
    - Mengizinkan pelacakan GPS saat jam sekolah setelah dipindai oleh Guru BK.
    - Melihat status presensi masuk/pulang serta status pelacakan diri.
 2. **Guru BK**:
@@ -22,6 +22,8 @@ Aplikasi **PRESLOC** dibuat untuk membantu pihak sekolah, khususnya **Guru Bimbi
    - Peringatan radius dan jumlah siswa di luar area hanya berlaku untuk siswa yang belum tercatat pulang pada hari tersebut.
 
 Pada navigasi bawah Guru BK, label menu hanya ditampilkan pada tab yang sedang dipilih agar tujuh menu tetap lebih ringkas di layar ponsel. Navigasi siswa tetap menampilkan seluruh label.
+
+Presensi Masuk memerlukan lokasi terakhir yang diterima server berumur maksimal 60 detik dan berada dalam radius sekolah. Saat QR dibuat/diperbarui, aplikasi mengirim satu snapshot lokasi; tracking berkala baru aktif setelah presensi Masuk. Server menghitung jarak dari koordinat, bukan dari jarak/status klien. QR diterbitkan sebagai token acak oleh server, berlaku 3 menit, dan hanya dapat dipakai sekali. Jika snapshot lokasi lebih lama dari 60 detik, siswa perlu memperbarui QR sebelum presensi Masuk. Presensi Pulang memerlukan presensi Masuk pada tanggal yang sama. Aturan ini memerlukan migrasi [`supabase/presloc_attendance_security.sql`](./supabase/presloc_attendance_security.sql) dijalankan pada project Supabase setelah RPC dasar. Umur lokasi tidak mencegah GPS spoofing pada perangkat yang dikompromikan.
 
 ---
 
@@ -78,7 +80,7 @@ Pada navigasi bawah Guru BK, label menu hanya ditampilkan pada tab yang sedang d
 -  **Autentikasi & Form Login**: Validasi input NIS / Email dan kata sandi dengan feedback visual SnackBar.
 -  **Session Persistence**: Penyimpanan sesi login menggunakan `shared_preferences` (auto-login saat aplikasi ditutup/buka kembali).
 -  **Logout**: Tombol logout pada profil yang menghapus data sesi.
--  **Dynamic QR Code Siswa**: Generate QR Code sungguhan via pustaka `qr_flutter` berbasis data terstruktur siswa.
+-  **Dynamic QR Code Siswa**: QR berisi token acak server, berlaku 3 menit, dan hanya dapat dipakai sekali saat presensi.
 -  **Kamera QR Scanner Guru BK**: Integrasi kamera langsung via `mobile_scanner` dengan tombol flash dan switch camera.
 -  **GPS & Geofencing Calculation**: Pengambilan koordinat posisi real-time via `geolocator` dan perhitungan jarak (meter) ke koordinat sekolah (`-7.797068, 110.370529`).
 -  **Modal Detail Pelanggaran**: Bottom Sheet rincian pelanggaran pada halaman peringatan Guru BK.
